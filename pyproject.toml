@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "foilprint"
+version = "0.1.0"
+description = "Physics-augmented shape latents for AirfRANS flow surrogates (FluidsBench entry)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy==2.5.2",
+    "airfrans==0.1.5.1",
+    "pyvista==0.48.4",
+    "vtk==9.6.2",
+    "torch>=2.4",
+    "scipy",
+    "pydantic>=2.13",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "matplotlib", "neurolume[torch]==0.1.7"]  # neurolume: architecture diagram (docs/architecture.py)
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

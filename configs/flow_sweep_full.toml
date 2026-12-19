@@ -1,0 +1,38 @@
+# Flow-model sweep on the AirfRANS `full` split, at the 50k-step budget with the current model.
+# Run with hpc/submit_sweep.sh (see docs/hpc.md). Results: runs/flow/full-sweep2/.
+#
+# Every candidate uses FlowTrainConfig's current defaults: law-of-the-wall prior, near-wall points, the
+# nearest-wall inputs and a 300-per-side panel prior (fold 0 at the 100-epoch budget: 95.9, docs/history.md
+# section 19). The base sets the 50k-step budget of history.md section 13 (fold 0, laptop GPU: 3.75 h).
+# 4 candidates x 5 folds = 20 tasks.
+#
+# TODO: check the per-task time with time_steps.slurm before submitting; these are CPU nodes, and the budget was
+# only measured on a GPU. If it is too slow, lower `epochs` in [base] for every candidate.
+
+split = "full"
+run_name = "full-sweep2"
+shape_run = "full-hpc"   # runs/shape_ae/full-hpc: 5-fold encoders + refit, built by the prepare job
+k = 5
+folds = [0, 1, 2, 3, 4]
+
+[base]                   # FlowTrainConfig settings shared by every candidate
+epochs = 625             # 50k steps at 8 cases per step on 640 training cases (history.md section 13)
+points_per_case = 8192
+pool_points = 131072
+eval_every = 125         # full-mesh validation passes are slow on CPU; the final score is computed regardless
+
+[[candidates]]
+name = "base"            # the current defaults at the 50k-step budget
+settings = {}
+
+[[candidates]]
+name = "wall-share-0.1"  # near-wall points kept, wall share back to 10%: does the field win back (section 16)?
+settings = { wall_fraction = 0.1 }
+
+[[candidates]]
+name = "wall-share-0.15"
+settings = { wall_fraction = 0.15 }
+
+[[candidates]]
+name = "panels-600"      # a finer prior again: 150 -> 300 per side gave +0.6 (section 19). Needs its own caches,
+settings = { prior_panels = 600 }   # ~11 GB more, built by the prepare job

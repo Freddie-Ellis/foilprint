@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Data, checkpoints and run outputs (large; never commit)
+data/
+runs/
+results/
+checkpoints/
+*.pt
+*.npz
+
+# HPC
+.venv-hpc/
+slurm-*.out
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

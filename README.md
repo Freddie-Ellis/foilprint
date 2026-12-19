@@ -1,0 +1,116 @@
+# foilprint
+
+A FluidsBench AirfRANS entry built around a **physics-augmented shape latent**:
+a multi-task autoencoder compresses each airfoil's outline into a small vector
+`z` (its "foilprint"), trained to also predict its NACA parameters, its
+inviscid lift curve from a panel method, and (where available) its CFD loads.
+`z` then conditions a flow model that corrects a physics prior (panel method plus
+law of the wall), and a GP drag model fixes the integrated pressure drag.
+
+## Status
+
+| Piece | State |
+|---|---|
+| Case-name parsing (U, AoA, NACA params, Re) | done, tested |
+| Hess-Smith panel method (surface Cp, Cl, field velocity/pressure) | done, tested |
+| Multi-task shape autoencoder (model + loss) | done, tested |
+| Split lists with test-leakage guard | done, tested |
+| CFD loads (Cl, Cd) per training case, cached | done |
+| Shape-AE training with 5-fold selection (`python -m foilprint.train_shape`) | done, tested, run on `full` |
+| Flow data cache (mesh, wall distance, normals, panel prior) | done, tested |
+| Flow model + training (`python -m foilprint.train_flow`) | done, tested; fold 0 trained |
+| FluidsBench score on validation cases (`python -m foilprint.score_flow`) | done, tested; fold 0: 87.7 raw |
+| Drag projection (GP drag model + minimum wall-Cp change) | done, tested, on by default; fold 0: **91.0** at the default budget, **94.9** at 50k steps (`full-fold0-long50k-nearwall`, with the wall-normal fix and near-wall points); **95.3** at the default budget with the nearest-wall inputs (`full-fold0-nearestwall`); **95.9** with those and a 300-panel prior (`full-fold0-panels300`), where the projection is about neutral |
+| HPC sweep jobs (`hpc/`, `configs/`, `python -m foilprint.flow_sweep`) | written, tested locally; not yet run on Iridis — see [docs/hpc.md](docs/hpc.md) |
+| Prediction export + FluidsBench evaluation | to do (run on Linux/HPC) |
+
+- [docs/methodology.md](docs/methodology.md): how the current model works, simply, start to finish.
+- [docs/history.md](docs/history.md): every iteration tried, its fold-0 score and what it taught us.
+- [docs/architecture.html](docs/architecture.html): interactive architecture diagram (`docs/architecture.py`).
+
+## Layout
+
+```
+src/foilprint/
+  naming.py         parse case names; NACA target vector + mask
+  geometry.py       airfoil outline from NACA params (airfrans generator)
+  panel.py          Hess-Smith panel method
+  shape_targets.py  per-airfoil autoencoder samples (incl. panel Cl(alpha))
+  splits.py         training cases per FluidsBench split, leakage guard
+  models/autoencoder.py
+tests/
+data/               (git-ignored) raw AirfRANS dataset
+```
+
+## Setup (Windows)
+
+```powershell
+& "$env:USERPROFILE\.pyenv\pyenv-win\versions\3.12.4\python.exe" -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu126
+.\.venv\Scripts\python.exe -m pytest
+```
+
+Data: `Dataset.zip` (10,029,067,577 bytes) from
+`https://data.isir.upmc.fr/extrality/NeurIPS_2022/Dataset.zip`, unzipped to
+`data/raw/Dataset` (1,000 cases; `manifest.json` SHA-256 `3d1320...def13`
+matches the FluidsBench spec).
+
+The FluidsBench tools are expected in a sibling clone,
+`../fluidsbench-submission` (override with `FLUIDSBENCH_AIRFRANS_SPEC`).
+
+## Training the shape autoencoder
+
+Edit the settings block at the top of `src/foilprint/train_shape.py` (split,
+number of folds, the candidate settings to compare, whether to use the CFD
+loads head, loss-weight overrides for ablations), then:
+
+```powershell
+.\.venv\Scripts\python.exe -m foilprint.train_shape
+```
+
+Model selection uses **k-fold cross-validation** over the split's training
+airfoils, so every airfoil is used for training:
+
+1. Each candidate (e.g. `{"epochs": 400, "weight_decay": 1e-2}`) is trained k
+   times; each airfoil is in the validation fold exactly once.
+2. The candidate with the lowest mean validation loss is refit on **all** the
+   training airfoils. There is no early stopping: the epoch count is itself a
+   candidate setting, so the refit uses the same schedule.
+
+A run writes to `runs/shape_ae/<split>-<time>/`:
+- `selection.json`: every candidate's per-fold metrics, mean and std, and the chosen one
+- `cand<i>/fold<j>/`: each fold's `log.csv`, `model.pt`, `metrics.json`, `config.json`
+- `final/model.pt`: the refit model to use downstream (with its normalisation and case list)
+
+Metrics, on each fold's validation airfoils:
+- `recon_rmse_chord`: outline reconstruction error, in chords
+- `naca_mae_<slot>`: NACA parameter error in the name's own units
+- `series_acc`: 4- vs 5-digit classification accuracy
+- `reflex_acc`: 5-digit reflex flag accuracy (5-digit airfoils only)
+- `panel_cl_rmse`, `cfd_cl_rmse`, `cfd_cd_rmse`: head errors
+- `probe_r2_*`: how well a linear fit on `z` recovers thickness, inviscid
+  Cl at 0 deg and lift slope (1 = perfectly linear)
+
+## Rules this project follows
+
+- **Test cases are for the final evaluation only.** No fitting, early
+  stopping, model selection, tuning or normalisation statistics on them.
+  `splits.training_cases` refuses to return a list that contains the split's
+  test cases.
+- **One model per split.** Splits overlap: 155 `full` training cases are
+  `aoa_extrapolation` test cases, and 159 `aoa_extrapolation` training cases
+  are `full`/`scarce` test cases. Never reuse a model across splits.
+- **Panel-method targets come from training airfoils only.** Running the
+  panel method on a test airfoil at prediction time is input processing.
+- **Scoring support files contain test-set truth.** They are only fetched on
+  the machine that runs the official evaluation, never alongside training.
+- The FluidsBench scripts import `fcntl` and so need Linux (the HPC, WSL or
+  their Docker image); this project's own code runs on Windows.
+
+## First checks on real data
+
+- 1,000 cases: 489 4-digit, 511 5-digit; U 31.3-93.6 m/s, AoA -4.9 to 14.9 deg,
+  Re 2.0-6.0 M.
+- Panel-method surface Cp vs CFD on a sample case (AoA 11.3 deg): correlation
+  0.975; panel Cl 1.82 vs CFD 1.39, the viscous gap the network has to learn.
