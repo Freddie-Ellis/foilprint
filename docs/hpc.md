@@ -62,6 +62,26 @@ superseded by the fold-0 runs in `docs/history.md` and was never run.
    downloads and unzips the dataset, and checks its size and manifest
    checksum against the FluidsBench split files.
 
+   **No internet on the login node** (Iridis 6, December 2026): copy
+   everything from the PC first, and `setup.sh` then skips each download.
+   Run the PC steps in Git Bash from `C:\dev`.
+   - Wheels (447 MB): on the PC, run `pip download` with `--platform
+     manylinux_2_28_x86_64 --python-version 3.12 --only-binary=:all:` for
+     CPU torch (index `https://download.pytorch.org/whl/cpu`) and the
+     `pyproject.toml` dependencies plus `setuptools wheel`. Copy the folder
+     to `~/foilprint-wheels` on Iridis. When that folder exists, `setup.sh`
+     installs from it with `--no-index`.
+   - Code: on the PC, `git -C foilprint bundle create ../foilprint.bundle --all`;
+     on Iridis, `git clone foilprint.bundle foilprint`.
+   - FluidsBench (1.1 MB, not the 13 GB clone): on the PC, `tar -czf
+     fluidsbench-min.tgz --exclude='*profile-truth*' benchmark-specs/airfrans
+     reference scripts schemas requirements-airfrans-evaluator.txt` inside
+     `fluidsbench-submission`. On Iridis, unpack it into
+     `~/fluidsbench-submission`, next to the repository.
+   - Dataset: `sftp` the 10 GB zip to `$FOILPRINT_DATA/raw/Dataset.zip`,
+     using `reput` to resume after a dropped connection. `setup.sh` skips the
+     download when the size matches, then unzips and checks it.
+
 4. **Time a CPU node** (10–20 min, no dataset needed):
    ```bash
    sbatch hpc/slurm/time_steps.slurm

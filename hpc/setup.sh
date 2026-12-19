@@ -16,6 +16,8 @@ TORCH_INDEX="https://download.pytorch.org/whl/cpu"
 DATASET_URL="https://data.isir.upmc.fr/extrality/NeurIPS_2022/Dataset.zip"
 DATASET_BYTES=10029067577
 MANIFEST_SHA256="3d1320005bcf3d94df80df2bf8338dd6ce6d394c6beafa14849b4ce1de7def13"
+# Linux wheels for an offline install; used when this folder exists.
+WHEELS="${HOME}/foilprint-wheels"
 
 if ! command -v module > /dev/null 2>&1; then
     source /etc/profile > /dev/null 2>&1 || true
@@ -34,9 +36,15 @@ if [ ! -f "${venv}/python_module" ]; then
     echo "Using ${python_module}: $(command -v python3) ($(python3 --version))"
     python3 -m venv "${venv}"
     source "${venv}/bin/activate"
-    pip install --upgrade pip
-    pip install torch --index-url "${TORCH_INDEX}"
-    pip install -e "${repo_root}"
+    if [ -d "${WHEELS}" ]; then
+        # Offline: wheels copied over by hand (see docs/hpc.md, "No internet on the login node").
+        pip install --no-index --find-links "${WHEELS}" torch
+        pip install --no-index --find-links "${WHEELS}" -e "${repo_root}"
+    else
+        pip install --upgrade pip
+        pip install torch --index-url "${TORCH_INDEX}"
+        pip install -e "${repo_root}"
+    fi
     echo "${python_module}" > "${venv}/python_module"
 fi
 load_python
@@ -52,7 +60,10 @@ fi
 raw="${FOILPRINT_DATA}/raw"
 mkdir -p "${raw}"
 if [ ! -f "${raw}/Dataset/manifest.json" ]; then
-    curl -L -C - --retry 5 --retry-delay 10 -o "${raw}/Dataset.zip" "${DATASET_URL}"
+    # Skip the download when a complete zip is already there (for example copied over with scp).
+    if [ "$(stat -c %s "${raw}/Dataset.zip" 2>/dev/null || echo 0)" != "${DATASET_BYTES}" ]; then
+        curl -L -C - --retry 5 --retry-delay 10 -o "${raw}/Dataset.zip" "${DATASET_URL}"
+    fi
     actual="$(stat -c %s "${raw}/Dataset.zip")"
     if [ "${actual}" != "${DATASET_BYTES}" ]; then
         echo "Dataset.zip is ${actual} bytes, expected ${DATASET_BYTES}; re-run to resume the download." >&2
