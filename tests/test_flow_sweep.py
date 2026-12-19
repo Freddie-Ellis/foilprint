@@ -20,11 +20,11 @@ def _sweep(**overrides: object) -> SweepConfig:
 
 def test_shipped_config_loads() -> None:
     sweep = load_sweep(CONFIG)
-    assert len(sweep.tasks()) == len(sweep.candidates) * len(sweep.folds) == 25
-    first = sweep.flow_config(sweep.candidates[0])
-    assert first.epochs == 100 and first.prior == "panel"  # candidate overrides base
-    assert sweep.flow_config(sweep.candidates[3]).epochs == 300
-    assert sweep.flow_config(sweep.candidates[3]).prior == "wall_law"
+    assert len(sweep.tasks()) == len(sweep.candidates) * len(sweep.folds) == 20
+    base = sweep.flow_config(sweep.candidates[0])
+    assert base.epochs == 625 and base.points_per_case == 8192  # from [base]
+    assert sweep.flow_config(sweep.candidates[1]).wall_fraction == 0.1  # candidate overrides the default
+    assert sweep.flow_config(sweep.candidates[3]).prior_panels == 600
 
 
 def test_task_order_is_candidate_major() -> None:

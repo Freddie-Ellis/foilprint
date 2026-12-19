@@ -6,8 +6,8 @@ Edit the settings block, then run:
 
 For each network size and thread count it times training steps on random
 data of the real shape (no dataset needed), then prints the estimated hours
-per sweep task, so the Slurm core count and time limit can be set from a
-measurement rather than a guess.
+per sweep task, so the Slurm core count and time limit come from a
+measurement.
 """
 
 from __future__ import annotations

@@ -26,13 +26,27 @@ fi
 # --- 1. Python environment
 venv="${repo_root}/.venv-hpc"
 if [ ! -f "${venv}/python_module" ]; then
-    module purge
-    python_module="$(module -t avail python 2>&1 | grep -E '^python/3\.12' | sort -V | tail -n 1)"
+    # First module whose python3 is 3.12 with ctypes (PyTorch imports it). Iridis 6's python/3.12 and
+    # python/3.12.6 were built without it (December 2026); its conda/python3 (Python 3.12.13) works.
+    python_module=""
+    candidates="$(module -t avail python 2>&1 | grep -E '^python/3\.12' | sed 's/(default)//' | sort -rV) conda/python3"
+    for candidate in ${candidates}; do
+        set +u  # module scripts (conda's especially) read unset variables
+        module purge
+        loaded=0
+        module load "${candidate}" > /dev/null 2>&1 && loaded=1
+        set -u
+        [ "${loaded}" = 1 ] || continue
+        if python3 -c "import sys, ctypes, ssl, sqlite3; assert sys.version_info[:2] == (3, 12)" > /dev/null 2>&1; then
+            python_module="${candidate}"
+            break
+        fi
+        echo "Skipping ${candidate}: not Python 3.12, or missing ctypes, ssl or sqlite3." >&2
+    done
     if [ -z "${python_module}" ]; then
-        echo "No python/3.12 module found; check 'module avail python' and edit this script." >&2
+        echo "No working python/3.12 module found; check 'module avail python' and edit this script." >&2
         exit 1
     fi
-    module load "${python_module}"
     echo "Using ${python_module}: $(command -v python3) ($(python3 --version))"
     python3 -m venv "${venv}"
     source "${venv}/bin/activate"
@@ -62,6 +76,11 @@ mkdir -p "${raw}"
 if [ ! -f "${raw}/Dataset/manifest.json" ]; then
     # Skip the download when a complete zip is already there (for example copied over with scp).
     if [ "$(stat -c %s "${raw}/Dataset.zip" 2>/dev/null || echo 0)" != "${DATASET_BYTES}" ]; then
+        if ! curl -sI --max-time 15 "${DATASET_URL}" > /dev/null; then
+            echo "Dataset.zip is missing or incomplete and ${DATASET_URL} can't be reached (no internet here?)." >&2
+            echo "Copy it to ${raw}/Dataset.zip (${DATASET_BYTES} bytes) and re-run; see docs/hpc.md." >&2
+            exit 1
+        fi
         curl -L -C - --retry 5 --retry-delay 10 -o "${raw}/Dataset.zip" "${DATASET_URL}"
     fi
     actual="$(stat -c %s "${raw}/Dataset.zip")"

@@ -6,8 +6,7 @@
 # section 19). The base sets the 50k-step budget of history.md section 13 (fold 0, laptop GPU: 3.75 h).
 # 4 candidates x 5 folds = 20 tasks.
 #
-# TODO: check the per-task time with time_steps.slurm before submitting; these are CPU nodes, and the budget was
-# only measured on a GPU. If it is too slow, lower `epochs` in [base] for every candidate.
+# Per-task time on Iridis CPU nodes (time_steps.slurm, 19 Dec 2026): 6.4-6.8 h at 16 threads for every candidate.
 
 split = "full"
 run_name = "full-sweep2"

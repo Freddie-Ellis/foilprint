@@ -1,6 +1,6 @@
 #!/bin/bash
 # Submit a whole sweep on the Iridis login node, as three chained jobs:
-#     prepare (CPU)  ->  one array task per (candidate, fold) (GPU)  ->  collect
+#     prepare (CPU)  ->  one array task per (candidate, fold) (CPU)  ->  collect
 #
 #     bash hpc/submit_sweep.sh configs/flow_sweep_full.toml
 #     bash hpc/submit_sweep.sh configs/flow_sweep_full.toml --dry-run     show the sbatch commands only

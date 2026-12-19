@@ -75,7 +75,8 @@ superseded by the fold-0 runs in `docs/history.md` and was never run.
      on Iridis, `git clone foilprint.bundle foilprint`.
    - FluidsBench (1.1 MB, not the 13 GB clone): on the PC, `tar -czf
      fluidsbench-min.tgz --exclude='*profile-truth*' benchmark-specs/airfrans
-     reference scripts schemas requirements-airfrans-evaluator.txt` inside
+     examples/airfrans-profile-extraction reference scripts schemas
+     requirements-airfrans-evaluator.txt` inside
      `fluidsbench-submission`. On Iridis, unpack it into
      `~/fluidsbench-submission`, next to the repository.
    - Dataset: `sftp` the 10 GB zip to `$FOILPRINT_DATA/raw/Dataset.zip`,
@@ -139,7 +140,9 @@ them into `runs/flow/<run_name>/` and prints `results.md`. Set
 sbatch hpc/slurm/refit.slurm configs/flow_sweep_full.toml
 ```
 
-It re-packs at the end, so run the download script again to fetch the final model.
+It re-packs at the end, so run the download script again with `$WithModels = $true` to fetch the final
+model. The refit also copies its shape encoder next to the model (`shape_encoder.pt`), so the models archive
+holds everything `predict_test` needs, which `src/foilprint/predict_test.py` then runs on the PC.
 
 ## Your own sweeps
 

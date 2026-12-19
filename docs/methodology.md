@@ -188,13 +188,31 @@ Points still lost:
 This is the default budget (100 epochs). See history.md for the 50k-step runs and the comparison with leaderboard
 entries.
 
-## 7. Prediction and submission (to do)
+## 7. Prediction and submission (`predict_test.py`)
 
-1. For each test case: read the mesh and wall geometry (no flow fields), compute the prior, encode the
-   outline, run the flow network, apply the drag projection.
-2. Write `predictions/<case_id>.npz` (velocity in m/s, kinematic pressure, points).
-3. On Linux: validate, evaluate and package with `../fluidsbench-submission`, then open a pull request.
-   Disclose Claude's part in the methodology `record_note`.
+1. The sweep's refit (`flow_sweep refit`) trains the chosen candidate on all 800 training cases and keeps a
+   copy of its shape encoder (`shape_encoder.pt`, with its SHA-256 in `shape_encoder.json`) next to `model.pt`.
+2. `predict_test` loads the refit model, the encoder and, if the candidate's mean validation score with the drag
+   projection is at least its score without, the drag GP. It checks that the model has no validation cases and
+   was trained on no test case, and that the encoder matches its recorded digest.
+3. For each of the 200 test cases, in the official order (`splits.evaluation_cases`), it:
+   - reads the meshes, using only the mesh points, wall distance and airfoil normals (`case_from_meshes` with
+     `with_targets=False`; no flow field);
+   - computes the 300-per-side panel prior and the nearest-wall inputs;
+   - encodes the outline and runs the flow network;
+   - applies the drag projection, with weights from the airfoil mesh.
+4. It writes `predictions/<case_id>.npz` with exactly `velocity` (m/s), `pressure` (kinematic, m²/s²),
+   `internal_points` and `airfoil_points`, the last two copied unchanged from the meshes. It also writes
+   `inference_timing.json` (FluidsBench `fluidsbench-complete-case-v1`: per-case timer from meshes in memory to
+   predictions in memory; setup, mesh reads and writes outside it) and `checkpoints.json` (digests).
+5. On Linux (WSL), from the fork of `fluidsbench-submission`: `validate-entry`, `evaluate-entry` (once),
+   `package`, `verify-package`, then a pull request with only the result directory. Disclose Claude's part in
+   the methodology `record_note`.
+
+Pipeline check: with `CHECK_MODEL_DIR` set to a fold model, the same code predicts that fold's validation
+cases and scores them. On fold 0 of `full-fold0-panels300`, its predictions match the cached-case predictions
+to float32 rounding (relative difference ~5e-8 on 3 cases). It took 9.6–10.4 s per case on the laptop
+(NVIDIA T500).
 
 ## 8. Options that exist but are off
 
@@ -202,11 +220,17 @@ Each is in `FlowTrainConfig`; history.md has the results.
 
 | Option | What it does | Why it's off |
 |---|---|---|
-| `physics_weight` | RANS continuity and momentum residuals on mesh stencils (`physics.py`) | lowered the score (87.2 at 0.01, 77.8 at 0.1) |
-| `force_weight` | loss on integrated pressure drag and lift | fixed drag but distorted surface pressure; the projection does better |
 | `drop_features` | leave inputs out | dropping the wall-only inputs scored 81.3 |
 | `prior = "panel"` | inviscid prior instead of the law of the wall | 86.9 against 87.7 |
-| `case_pressure_power` | divides each case's Cp loss by its CFD Cp mean square (to this power), like the scorer's per-case relative error | power 1 scored 94.9 against 95.3 |
+
+Tried and removed from the code (results kept in history.md; `FlowTrainConfig.from_saved` still loads models
+saved with them switched off):
+
+| Former option | What it did | Result on fold 0 |
+|---|---|---|
+| `physics_weight` | RANS continuity and momentum residuals on mesh stencils | lowered the score (87.2 at 0.01, 77.8 at 0.1) |
+| `force_weight` | loss on integrated pressure drag and lift | fixed drag but distorted surface pressure; the projection does better |
+| `case_pressure_power` | divided each case's Cp loss by its CFD Cp mean square, like the scorer's per-case relative error | power 1 scored 94.9 against 95.3 |
 
 ## 9. Parameters and files
 
@@ -229,4 +253,5 @@ Each is in `FlowTrainConfig`; history.md has the results.
 | `benchmark_score.py`, `score_flow.py` | FluidsBench validation score |
 | `splits.py`, `cfd_loads.py`, `paths.py` | training lists and leakage guard, cached loads, locations |
 | `flow_sweep.py` | k-fold sweeps as Slurm steps (see [hpc.md](hpc.md)) |
-| `physics.py` | RANS residuals (option, off) |
+| `time_steps.py` | training speed on a machine, for Slurm settings |
+| `predict_test.py` | test-case predictions and inference timing for the submission |

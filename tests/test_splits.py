@@ -11,7 +11,7 @@ needs_data = pytest.mark.skipif(not (DATA / "manifest.json").exists(), reason="A
 
 
 @needs_spec
-def test_only_open_splits_are_used():
+def test_only_open_splits_are_used() -> None:
     assert set(splits.open_splits()) == {"full", "scarce", "aoa_extrapolation"}
     assert len(splits.test_ids("full")) == 200
     assert splits.test_ids("full") == splits.test_ids("scarce")
@@ -21,16 +21,26 @@ def test_only_open_splits_are_used():
 
 
 @needs_spec
+def test_evaluation_cases_keep_the_official_order() -> None:
+    cases = splits.evaluation_cases("full")
+    listed = json.loads(splits.open_splits()["full"].read_text(encoding="utf-8"))["case_ids"]
+    assert cases == listed and len(set(cases)) == 200
+    assert set(cases) == splits.test_ids("full")
+    with pytest.raises(ValueError):
+        splits.evaluation_cases("reynolds_extrapolation")
+
+
+@needs_spec
 @needs_data
 @pytest.mark.parametrize("split, n", [("full", 800), ("scarce", 200), ("aoa_extrapolation", 804)])
-def test_training_cases_are_clean(split, n):
+def test_training_cases_are_clean(split: str, n: int) -> None:
     train = splits.training_cases(DATA, split)
     assert len(train) == n
     assert not set(train) & splits.test_ids(split)
 
 
 @needs_spec
-def test_guard_catches_leak(tmp_path):
+def test_guard_catches_leak(tmp_path: Path) -> None:
     test_case = sorted(splits.test_ids("full"))[0]
     (tmp_path / "manifest.json").write_text(json.dumps({"full_train": [test_case]}))
     with pytest.raises(splits.LeakageError):
@@ -50,7 +60,7 @@ def test_kfold_covers_every_case_once() -> None:
         splits.kfold(ids, k=1)
 
 
-def test_dev_split_is_deterministic():
+def test_dev_split_is_deterministic() -> None:
     ids = [f"case{i}" for i in range(100)]
     a = splits.dev_split(ids, 0.1, seed=3)
     assert a == splits.dev_split(list(reversed(ids)), 0.1, seed=3)

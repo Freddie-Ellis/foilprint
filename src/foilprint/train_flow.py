@@ -44,7 +44,7 @@ import numpy as np
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import drag_gp, paths, physics, splits, wall_forces
+from . import drag_gp, paths, splits, wall_forces
 from .flow_data import (
     FEATURE_NAMES,
     NEAREST_WALL_FEATURES,
@@ -67,7 +67,7 @@ SPLIT: splits.SplitId = "full"
 DATA_ROOT: Path = paths.DATASET_ROOT
 CACHE_DIR: Path = paths.CACHE_DIR
 SHAPE_RUN: Path = paths.RUNS_DIR / "shape_ae" / "full-20261211-183501"
-FOLDS_TO_RUN: list[int] = [0]  # TODO: run all folds (list(range(k))) on the HPC
+FOLDS_TO_RUN: list[int] = [0]  # folds to train here; k-fold sweeps run through flow_sweep (docs/hpc.md)
 REFIT_ALL: bool = False  # True: also train on all training cases with the refit encoder
 RUN_NAME: str | None = None  # None -> runs/flow/<split>-<time>
 # ---------------------------------------------------------------------
@@ -97,6 +97,9 @@ def load_flow_case(cache_dir: Path, name: str, nearest_wall: bool, panels: int =
     return attach_wall_fields(case, cache_dir, panels) if nearest_wall else case
 
 
+PriorKind = Literal["wall_law", "panel"]
+
+
 class FlowTrainConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")  # a misspelt setting is an error, not silently ignored
 
@@ -120,11 +123,6 @@ class FlowTrainConfig(BaseModel):
     # tangential speed of the wall point nearest each mesh point (off-wall points otherwise see no normal).
     # Fold 0, default budget: 93.6 -> 95.3 (history.md, section 17). TODO: confirm on all folds (sweep).
     nearest_wall_features: bool = True
-    # Per-case pressure weights (``case_pressure_weights``): each training case's Cp loss is divided by its CFD
-    # Cp mean square (wall nodes: over the wall; other points: over the field) to this power, so the loss tracks
-    # the scorer's per-case relative errors. 0 is off, 1 matches the scorer: high-angle cases have pressure fields
-    # 5-6x larger, so plain MSE favours them. Fold 0, power 1: 95.3 -> 94.9 (history.md, section 18), so off.
-    case_pressure_power: float = 0.0
     # Panels per side of the prior's panel method; each count has its own caches (the first run at a new count
     # derives them from the PRIOR_PANELS_PER_SIDE ones). Fold 0: 150 -> 300 took 95.3 -> 95.9 (history.md, section 19).
     # Models saved before this setting used 150. TODO: try 600 (prior discretisation error against 1,200).
@@ -135,19 +133,10 @@ class FlowTrainConfig(BaseModel):
     wall_scale: float = 5e-5
     # Velocity base the network corrects: "wall_law" (law-of-the-wall prior) or "panel" (inviscid prior, as in
     # the first fold-0 runs). TODO: confirm "wall_law" on all folds (sweep).
-    prior: Literal["wall_law", "panel"] = "wall_law"
+    prior: PriorKind = "wall_law"
     lr: float = 1e-3  # TODO: tune
     weight_decay: float = 1e-4
     grad_clip: float = 1.0  # max gradient norm; stops the loss spike seen at peak learning rate
-    # RANS physics term (``physics``): weight on the robust relative continuity + momentum residual at mesh
-    # stencils; 0 turns it off (and skips the stencil cache). Fold 0: 0.1 scored 77.8 and 0.01 scored 87.2, vs
-    # 87.7 without (docs/history.md). TODO: a late start or excluding the inner BL, if it's revisited.
-    physics_weight: float = 0.0
-    physics_pool_centres: int = 512  # stencils per training case kept in RAM; TODO: raise if RAM allows
-    physics_centres_per_case: int = 128  # stencils per case per step (each costs 1 + K_MAX evaluations); TODO: tune
-    # Pressure-force term (``wall_forces``): weight on mean squared error of each step's cases' integrated pressure
-    # drag and lift, each divided by its spread over the training cases; 0 turns it off. TODO: sweep on fold 0.
-    force_weight: float = 0.0
     # Drag projection (``drag_gp`` + ``wall_forces.project_drag``): fit a GP for each case's pressure drag on the
     # training airfoils, save it beside the model, and also score predictions whose wall Cp is moved to match it.
     # Fold 0: 87.7 -> 91.0 (Cd R^2 0.751 -> 0.981). TODO: confirm on all folds (sweep).
@@ -157,6 +146,32 @@ class FlowTrainConfig(BaseModel):
     drop_features: list[str] = Field(default_factory=list)
     eval_every: int = 10
     seed: int = 0
+
+    @classmethod
+    def from_saved(cls, raw: dict[str, Any]) -> FlowTrainConfig:
+        """The config a saved model was trained with (``model.pt``'s ``config``).
+
+        Settings added since a model was trained take the value that reproduces it (``SAVED_DEFAULTS``), and
+        retired settings (``RETIRED_SETTINGS``) are accepted only at the value that switched them off.
+        """
+        values = dict(raw)
+        for key, off in RETIRED_SETTINGS.items():
+            if key in values and values.pop(key) != off and off is not None:
+                raise ValueError(f"model was trained with the retired setting {key}; it cannot be rebuilt")
+        return cls(**{**SAVED_DEFAULTS, **values})
+
+
+# Values that reproduce models saved before a setting existed: plain velocity output (no wall factor), the
+# inviscid panel prior, no nearest-wall inputs, and 150 panels per side.
+SAVED_DEFAULTS: dict[str, Any] = {"wall_scale": 0.0, "prior": "panel", "nearest_wall_features": False,
+                                  "prior_panels": 150}
+# Removed training terms and the value that turned each off (None: any value, as it only mattered when on). All
+# scored worse on fold 0 (docs/history.md): the RANS residual loss (physics_*), the integrated pressure-force loss
+# (force_weight) and per-case pressure weights (case_pressure_power).
+RETIRED_SETTINGS: dict[str, float | None] = {
+    "physics_weight": 0.0, "physics_pool_centres": None, "physics_centres_per_case": None,
+    "force_weight": 0.0, "case_pressure_power": 0.0,
+}
 
 
 # ------------------------------------------------------------- shape latents
@@ -179,6 +194,14 @@ def load_encoder(path: Path, device: torch.device) -> tuple[MultiTaskShapeAE, di
 def encode_shapes(names: list[str], encoder_path: Path, cache_dir: Path | None, device: torch.device) -> np.ndarray:
     """Shape latent z for each case, (len(names), latent)."""
     model, state = load_encoder(encoder_path, device)
+    return encode_with(model, state, names, cache_dir, device)
+
+
+@torch.no_grad()
+def encode_with(
+    model: MultiTaskShapeAE, state: dict[str, Any], names: list[str], cache_dir: Path | None, device: torch.device
+) -> np.ndarray:
+    """``encode_shapes`` with an encoder already loaded by ``load_encoder``; ``cache_dir=None`` caches nothing."""
     cfg = ShapeTrainConfig(**state["config"])
     mean, std = (np.asarray(a, dtype=np.float32) for a in state["norm"]["shape"])
     shape = (shape_arrays(names, cfg.n_per_side, cache_dir)["shape"] - mean) / std
@@ -220,7 +243,6 @@ class Pool:
     n_wall: torch.Tensor  # (C,) number of wall + near-wall points at the start of each case's row
     cond: torch.Tensor  # (C, n_cond), normalised
     near: torch.Tensor | None = None  # (C, P) bool, near-wall points; None when they are not used
-    cp_weight: torch.Tensor | None = None  # (C, 2) per-case Cp loss weights (wall nodes, other points); None: all 1
 
 
 def wall_factor(sdf: np.ndarray, wall_scale: float) -> np.ndarray:
@@ -233,8 +255,6 @@ def wall_factor(sdf: np.ndarray, wall_scale: float) -> np.ndarray:
         return (sdf > 0).astype(np.float32)
     return sdf / (sdf + wall_scale)
 
-
-PriorKind = Literal["wall_law", "panel"]
 
 
 def velocity_base(case: CaseArrays, wall_scale: float, prior: PriorKind) -> np.ndarray:
@@ -312,7 +332,8 @@ def build_pool(
         if case.name != name:
             raise ValueError(f"case order mismatch: {case.name} != {name}")
         f, t, w, nr, nw = _pool_rows(case, n_points, wall_scale, prior, rng, columns, use_near_wall)
-        feats.append(f), targs.append(t), walls.append(w), nears.append(nr), n_wall.append(nw)
+        for rows, value in zip((feats, targs, walls, nears, n_wall), (f, t, w, nr, nw), strict=True):
+            rows.append(value)
     return np.stack(feats), np.stack(targs), np.stack(walls), np.stack(nears), np.asarray(n_wall)
 
 
@@ -331,25 +352,6 @@ def fit_flow_norm(features: np.ndarray, target: np.ndarray, cond: np.ndarray, co
         cond_mean=cond.mean(0).astype(np.float32),
         cond_std=(cond.std(0) + 1e-6).astype(np.float32),
     )
-
-
-def case_pressure_weights(mean_squares: np.ndarray, power: float) -> np.ndarray:
-    """Per-case Cp loss weights from each case's CFD Cp mean squares, (C, 2) -> (C, 2), mean 1 per column.
-
-    ``mean_squares`` holds, per training case, mean Cp^2 over its wall nodes and over all its points. The weight is
-    1 / mean square to ``power`` (1: the loss then sums each case's squared error relative to its own size, as the
-    scorer's per-case relative L2 does; 0: all 1).
-    """
-    w = np.asarray(mean_squares, dtype=np.float64) ** -power
-    return (w / w.mean(axis=0, keepdims=True)).astype(np.float32)
-
-
-def point_cp_weights(pool: Pool, case_idx: torch.Tensor, wall: torch.Tensor) -> torch.Tensor | None:
-    """(B, P) Cp loss weight of each sampled point: its case's wall weight on wall nodes, field weight elsewhere."""
-    if pool.cp_weight is None:
-        return None
-    w = pool.cp_weight[case_idx]  # (B, 2)
-    return torch.where(wall, w[:, :1], w[:, 1:])
 
 
 def sample_batch(
@@ -375,19 +377,16 @@ def sample_batch(
 
 def flow_loss(
     pred: torch.Tensor, target: torch.Tensor, wall: torch.Tensor, cfg: FlowTrainConfig,
-    near: torch.Tensor | None = None, cp_w: torch.Tensor | None = None,
+    near: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Weighted MSE on normalised outputs.
 
     Wall and near-wall points get ``wall_weight``. Velocity is not learned on
     the wall: no-slip sets it to zero exactly, so those terms are masked out.
-    ``cp_w`` (B, P) further weights the Cp channel point by point (``point_cp_weights``).
     """
     heavy = wall if near is None else wall | near
     point_w = torch.where(heavy, cfg.wall_weight, 1.0).unsqueeze(-1).expand_as(pred).clone()
     point_w[..., VELOCITY] = point_w[..., VELOCITY] * (~wall).unsqueeze(-1)
-    if cp_w is not None:
-        point_w[..., 2] = point_w[..., 2] * cp_w
     se = (pred - target) ** 2 * point_w
     per_channel = se.sum(dim=(0, 1)) / point_w.sum(dim=(0, 1)).clamp_min(1e-12)
     weights = torch.as_tensor(cfg.channel_weights, device=pred.device)
@@ -395,117 +394,15 @@ def flow_loss(
     return (per_channel * weights).sum(), {n: float(v) for n, v in zip(names, per_channel.detach())}
 
 
-# ---------------------------------------------------- pressure-force term
+# ------------------------------------------------------- pressure forces
 
 
-@dataclass
-class ForcePool:
-    """Per training case: wall-node weights giving (Cd_p, Cl_p) from wall Cp, in pool row order."""
-
-    weights: torch.Tensor  # (C, W, 2), zero beyond each case's wall nodes; W = max wall count
-    prior_cp: torch.Tensor  # (C, W) panel Cp at the wall nodes
-    true: torch.Tensor  # (C, 2) CFD pressure drag and lift coefficients
-    scale: torch.Tensor  # (2,) spread (std) of ``true`` over the training cases
-
-
-def force_rows(case: CaseArrays, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Weights and panel Cp at the wall nodes (the pool's first rows), and the true (Cd_p, Cl_p)."""
+def pressure_forces(case: CaseArrays, weights: np.ndarray) -> np.ndarray:
+    """A training case's CFD pressure drag and lift (Cd_p, Cl_p), from its wall Cp and ``wall_forces`` weights."""
     wall = np.flatnonzero(case.surface)
     if len(wall) != len(weights) or case.target is None:
         raise ValueError(f"{case.name}: {len(weights)} force weights for {len(wall)} wall nodes, or no targets")
-    true = weights.T @ case.target[wall, 2].astype(np.float64)
-    return weights.astype(np.float32), case.prior[wall, 2], true
-
-
-def force_loss(
-    model: FiLMFlowNet, pool: Pool, fpool: ForcePool, cond: torch.Tensor, case_idx: torch.Tensor,
-    norm_t: tuple[torch.Tensor, torch.Tensor], device: torch.device,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Mean squared error of integrated pressure drag and lift over the chosen cases, in units of their spread.
-
-    All of each case's wall nodes are evaluated (the integral needs every one);
-    rows past a case's wall nodes have zero weight.
-    """
-    n_rows = fpool.weights.shape[1]
-    feats = pool.features[case_idx, :n_rows].to(device)
-    out = model(feats, cond)
-    cp = fpool.prior_cp[case_idx].to(device) + out[..., 2] * norm_t[1][2] + norm_t[0][2]
-    pred = torch.einsum("cw,cwk->ck", cp, fpool.weights[case_idx].to(device))
-    err = (pred - fpool.true[case_idx].to(device)) / fpool.scale.to(device)
-    sq = err.pow(2).mean(0)
-    return sq.sum(), {"cdp_err_rel": float(sq[0].detach().sqrt()), "clp_err_rel": float(sq[1].detach().sqrt())}
-
-
-# --------------------------------------------------------- physics term
-
-
-@dataclass
-class PhysicsPool:
-    """Stencils per training case: network inputs at each centre and its neighbours, and derivative weights."""
-
-    features: torch.Tensor  # (C, M, 1 + K, F), normalised
-    base: torch.Tensor  # (C, M, 1 + K, 4): velocity base A (2), wall factor phi, prior Cp
-    coef: torch.Tensor  # (C, M, N_DERIV, K)
-    scale_cont: torch.Tensor  # (C, M) truth term sizes
-    scale_mom: torch.Tensor  # (C, M)
-    reynolds: torch.Tensor  # (C,)
-
-
-def physics_rows(
-    case: CaseArrays, st: physics.CaseStencils, n_centres: int, wall_scale: float, prior: PriorKind,
-    rng: np.random.Generator, columns: list[int],
-) -> tuple[np.ndarray, ...]:
-    """One case's physics-pool arrays (raw features) and its truth residual floor (cont, mom)."""
-    if len(st.centres) < n_centres:
-        raise ValueError(f"{case.name}: {len(st.centres)} stencils, fewer than physics_pool_centres {n_centres}")
-    keep = np.sort(rng.choice(len(st.centres), size=n_centres, replace=False))
-    centres, nbr = st.centres[keep], st.neighbours[keep]
-    per_node = np.column_stack([
-        velocity_base(case, wall_scale, prior), wall_factor(case.sdf, wall_scale), case.prior[:, 2],
-    ]).astype(np.float32)
-    sub = physics.CaseStencils(case.name, centres, nbr, st.coef[keep], st.scale_cont[keep], st.scale_mom[keep],
-                               st.reynolds)
-    floor = physics.truth_floor(sub, case.target) if case.target is not None else (math.nan, math.nan)
-    return (
-        physics.stencil_fields(case.features()[:, columns], centres, nbr),
-        physics.stencil_fields(per_node, centres, nbr),
-        sub.coef, sub.scale_cont, sub.scale_mom, np.float64(st.reynolds), np.asarray(floor),
-    )
-
-
-def physics_loss(
-    model: FiLMFlowNet, ppool: PhysicsPool, cond: torch.Tensor, case_idx: torch.Tensor, norm_t: tuple[torch.Tensor, torch.Tensor],
-    n_centres: int, gen: torch.Generator, device: torch.device,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Robust relative RANS residual, mean log(1 + r^2) for continuity and momentum, at random stencils.
-
-    The network is evaluated at every stencil node; its outputs become
-    physical fields exactly as in ``predict_case`` (velocity = A + phi * r,
-    Cp = prior + r, nu_t / nu = expm1 of the last channel), then go through
-    ``physics.rans_residuals`` in float64.
-    """
-    n_pool = ppool.features.shape[1]
-    j = (torch.rand(len(case_idx), n_centres, generator=gen) * n_pool).long()
-    rows = case_idx.unsqueeze(1)
-    feats, base = ppool.features[rows, j].to(device), ppool.base[rows, j].to(device)  # (B, m, 1+K, .)
-    b, m, nodes, n_feat = feats.shape
-    out = model(feats.reshape(b, m * nodes, n_feat), cond).reshape(b, m, nodes, N_OUT)
-    out = out * norm_t[1] + norm_t[0]
-    velocity = base[..., :2] + base[..., 2:3] * out[..., VELOCITY]
-    pressure = 0.5 * (base[..., 3] + out[..., 2])
-    nut_ratio = torch.expm1(out[..., 3]).clamp_min(0.0)
-    fields = torch.cat([velocity, pressure.unsqueeze(-1), nut_ratio.unsqueeze(-1)], dim=-1).double()
-    res = physics.rans_residuals(fields, ppool.coef[rows, j].to(device).double(),
-                                 ppool.reynolds[case_idx].to(device).double().view(-1, 1))
-    cont, mom = physics.relative_residuals(res, ppool.scale_cont[rows, j].to(device).double(),
-                                           ppool.scale_mom[rows, j].to(device).double())
-    # Robust: log(1 + r^2) ~ r^2 near the truth floor (~0.01) but grows only logarithmically for the heavy tail
-    # (the data-only model's momentum residual has p99 ~50x its terms), so a few stencils cannot swamp the data loss.
-    loss = torch.log1p(cont.pow(2)).mean() + torch.log1p(mom.pow(2)).mean()
-    with torch.no_grad():
-        parts = {"cont_rel_rms": float(cont.pow(2).mean().sqrt()), "mom_rel_rms": float(mom.pow(2).mean().sqrt()),
-                 "mom_rel_median": float(mom.median())}
-    return loss.float(), parts
+    return weights.T @ case.target[wall, 2].astype(np.float64)
 
 
 # ------------------------------------------------------------ prediction
@@ -609,6 +506,59 @@ def benchmark_validation(
 # -------------------------------------------------------------- training
 
 
+def training_pool(
+    train_names: list[str], cond_train: np.ndarray, cfg: FlowTrainConfig, columns: list[int], cache_dir: Path,
+) -> tuple[Pool, FlowNorm, list[float]]:
+    """The training point pool and the normalisation fitted on it, read in one pass over the training cases.
+
+    Also returns each case's CFD pressure drag when the drag projection is on (the drag GP's targets).
+    """
+    cdp_train: list[float] = []
+
+    def cases() -> Iterable[CaseArrays]:
+        for n in train_names:
+            case = load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels)
+            if cfg.drag_projection:
+                cdp_train.append(float(pressure_forces(case, wall_forces.load_weights(cache_dir, n))[0]))
+            yield case
+
+    feats, targs, walls, nears, n_wall = build_pool(
+        train_names, cases(), cfg.pool_points, cfg.wall_scale, cfg.prior, cfg.seed, columns, cfg.near_wall,
+    )
+    norm = fit_flow_norm(feats, targs, cond_train, columns)
+    pool = Pool(
+        features=torch.as_tensor((feats - norm.feat_mean) / norm.feat_std),
+        target=torch.as_tensor((targs - norm.target_mean) / norm.target_std),
+        wall=torch.as_tensor(walls),
+        n_wall=torch.as_tensor(n_wall),
+        cond=torch.as_tensor((cond_train - norm.cond_mean) / norm.cond_std),
+        near=torch.as_tensor(nears) if cfg.near_wall else None,
+    )
+    return pool, norm, cdp_train
+
+
+def train_epoch(
+    model: FiLMFlowNet, opt: torch.optim.Optimizer, sched: torch.optim.lr_scheduler.LRScheduler, pool: Pool,
+    cfg: FlowTrainConfig, gen: torch.Generator, device: torch.device,
+) -> float:
+    """One pass over the training cases, ``cases_per_step`` at a time; returns the mean step loss."""
+    model.train()
+    perm = torch.randperm(pool.features.shape[0], generator=gen)
+    losses: list[float] = []
+    for i in range(0, len(perm), cfg.cases_per_step):
+        idx = perm[i:i + cfg.cases_per_step]
+        x, y, wall, near = sample_batch(pool, idx, cfg.points_per_case, cfg.wall_fraction, gen)
+        pred = model(x.to(device), pool.cond[idx].to(device))
+        loss, _ = flow_loss(pred, y.to(device), wall.to(device), cfg, near.to(device))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        opt.step()
+        sched.step()
+        losses.append(float(loss.detach()))
+    return float(np.mean(losses))
+
+
 def train_flow(
     train_names: list[str],
     val_names: list[str] | None,
@@ -620,9 +570,9 @@ def train_flow(
     device: torch.device | None = None,
     log: Log = print,
 ) -> dict[str, float]:
-    """Train one flow model; with ``val_names`` evaluate on their full meshes.
+    """Train one flow model and save it; with ``val_names`` also evaluate on their full meshes.
 
-    ``dataset_root`` enables the force and wall-shear metrics at the end.
+    ``dataset_root`` enables the FluidsBench score of the validation cases at the end.
     """
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(cfg.seed)
@@ -631,91 +581,22 @@ def train_flow(
 
     cond_train = conditions(train_names, encode_shapes(train_names, encoder_path, cache_dir, device))
     columns = feature_columns(cfg.drop_features, cfg.nearest_wall_features)
-    use_physics = cfg.physics_weight > 0.0
-    phys_rows: list[tuple[np.ndarray, ...]] = []
-    phys_rng = np.random.default_rng(cfg.seed + 1)
-    use_force = cfg.force_weight > 0.0
-    f_rows: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    cdp_train: list[float] = []
-    cp_mean_squares: list[tuple[float, float]] = []
-
-    def training_cases() -> Iterable[CaseArrays]:
-        """Each training case once; the physics rows are taken on the same pass."""
-        for n in train_names:
-            case = load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels)
-            if use_physics:
-                st = physics.load_stencils(physics.stencil_path(cache_dir, n), n)
-                phys_rows.append(physics_rows(case, st, cfg.physics_pool_centres, cfg.wall_scale, cfg.prior, phys_rng,
-                                              columns))
-            if use_force:
-                f_rows.append(force_rows(case, wall_forces.load_weights(cache_dir, n)))
-            if cfg.drag_projection:
-                cdp_train.append(float(force_rows(case, wall_forces.load_weights(cache_dir, n))[2][0]))
-            if cfg.case_pressure_power > 0.0 and case.target is not None:
-                cp = case.target[:, 2].astype(np.float64)
-                cp_mean_squares.append((float(np.mean(cp[case.surface] ** 2)), float(np.mean(cp**2))))
-            yield case
-
-    feats, targs, walls, nears, n_wall = build_pool(
-        train_names, training_cases(), cfg.pool_points, cfg.wall_scale, cfg.prior, cfg.seed, columns, cfg.near_wall,
-    )
-    norm = fit_flow_norm(feats, targs, cond_train, columns)
-    ppool: PhysicsPool | None = None
-    if use_physics:
-        cols = list(zip(*phys_rows, strict=True))
-        ppool = PhysicsPool(
-            features=torch.as_tensor((np.stack(cols[0]) - norm.feat_mean) / norm.feat_std),
-            base=torch.as_tensor(np.stack(cols[1])),
-            coef=torch.as_tensor(np.stack(cols[2])),
-            scale_cont=torch.as_tensor(np.stack(cols[3])),
-            scale_mom=torch.as_tensor(np.stack(cols[4])),
-            reynolds=torch.as_tensor(np.asarray(cols[5])),
-        )
-        floor = np.stack(cols[6]).mean(0)
-        del phys_rows, cols
-        log(f"  physics pool: {cfg.physics_pool_centres} stencils per case; CFD truth floor "
-            f"(rms relative residual) continuity {floor[0]:.4f}, momentum {floor[1]:.4f}")
-    norm_t = (torch.as_tensor(norm.target_mean, device=device), torch.as_tensor(norm.target_std, device=device))
-    fpool: ForcePool | None = None
-    if use_force:
-        n_rows = max(len(w) for w, _, _ in f_rows)
-        weights = np.zeros((len(f_rows), n_rows, 2), dtype=np.float32)
-        prior_cp = np.zeros((len(f_rows), n_rows), dtype=np.float32)
-        for c, (w, pc, _) in enumerate(f_rows):
-            weights[c, :len(w)], prior_cp[c, :len(w)] = w, pc
-        true = np.stack([t for _, _, t in f_rows])
-        fpool = ForcePool(torch.as_tensor(weights), torch.as_tensor(prior_cp),
-                          torch.as_tensor(true, dtype=torch.float32), torch.as_tensor(true.std(0), dtype=torch.float32))
-        del f_rows
-        log(f"  force pool: up to {n_rows} wall nodes per case; training spread of Cd_p {true[:, 0].std():.5f}, "
-            f"Cl_p {true[:, 1].std():.4f}")
-    pool = Pool(
-        features=torch.as_tensor((feats - norm.feat_mean) / norm.feat_std),
-        target=torch.as_tensor((targs - norm.target_mean) / norm.target_std),
-        wall=torch.as_tensor(walls),
-        n_wall=torch.as_tensor(n_wall),
-        cond=torch.as_tensor((cond_train - norm.cond_mean) / norm.cond_std),
-        near=torch.as_tensor(nears) if cfg.near_wall else None,
-        cp_weight=(torch.as_tensor(case_pressure_weights(np.array(cp_mean_squares), cfg.case_pressure_power))
-                   if cfg.case_pressure_power > 0.0 else None),
-    )
-    if pool.cp_weight is not None:
-        cw = pool.cp_weight.numpy()
-        log(f"  per-case Cp weights (power {cfg.case_pressure_power}): wall {cw[:, 0].min():.3f}-{cw[:, 0].max():.2f}, "
-            f"field {cw[:, 1].min():.3f}-{cw[:, 1].max():.2f} (mean 1)")
-    del feats, targs, walls, nears
+    pool, norm, cdp_train = training_pool(train_names, cond_train, cfg, columns, cache_dir)
     log(f"  pool ready: {len(train_names)} cases x {cfg.pool_points} points ({time.time() - t0:.0f} s)"
-        + (f"; wall + near-wall points per case: median {int(np.median(n_wall))}" if cfg.near_wall else ""))
+        + (f"; wall + near-wall points per case: median {int(np.median(pool.n_wall.numpy()))}" if cfg.near_wall else ""))
 
     val_cases: list[CaseArrays] = []
     cond_val = np.zeros((0, pool.cond.shape[1]), dtype=np.float32)
+    prior_metrics: dict[str, float] = {}
     if val_names:
         val_cases = [load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels) for n in val_names]
         cond_val = conditions(val_names, encode_shapes(val_names, encoder_path, cache_dir, device))
         prior_metrics = mean_metrics([field_metrics(prior_prediction(c, cfg.prior), c) for c in val_cases], "prior_")
         log(f"  {cfg.prior} prior alone: " + ", ".join(f"{k} {v:.4f}" for k, v in prior_metrics.items()))
-    else:
-        prior_metrics = {}
+
+    def predict_validation() -> dict[str, np.ndarray]:
+        return {c.name: predict_case(model, c, cond_val[j], norm, cfg.wall_scale, cfg.prior, device, columns=columns)
+                for j, c in enumerate(val_cases)}
 
     model = FiLMFlowNet(len(columns), pool.cond.shape[1], N_OUT, cfg.width, cfg.depth, cfg.cond_hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -728,61 +609,13 @@ def train_flow(
     with open(out_dir / "log.csv", "w", newline="", encoding="utf-8") as log_file:
         writer: csv.DictWriter[str] | None = None
         for epoch in range(1, cfg.epochs + 1):
-            model.train()
-            perm = torch.randperm(len(train_names), generator=gen)
-            running: list[float] = []
-            running_aux: dict[str, list[float]] = {}
-            for i in range(0, len(perm), cfg.cases_per_step):
-                idx = perm[i:i + cfg.cases_per_step]
-                x, y, wall, near = sample_batch(pool, idx, cfg.points_per_case, cfg.wall_fraction, gen)
-                cond = pool.cond[idx].to(device)
-                pred = model(x.to(device), cond)
-                cp_w = point_cp_weights(pool, idx, wall)
-                loss, _ = flow_loss(pred, y.to(device), wall.to(device), cfg, near.to(device),
-                                    None if cp_w is None else cp_w.to(device))
-                opt.zero_grad(set_to_none=True)
-                terms: dict[str, torch.Tensor] = {"data": loss}
-                parts: dict[str, float] = {}
-                if ppool is not None:
-                    phys, p_parts = physics_loss(model, ppool, cond, idx, norm_t, cfg.physics_centres_per_case, gen, device)
-                    terms["phys"], parts = cfg.physics_weight * phys, {**parts, **p_parts}
-                if fpool is not None:
-                    force, f_parts = force_loss(model, pool, fpool, cond, idx, norm_t, device)
-                    terms["force"], parts = cfg.force_weight * force, {**parts, **f_parts}
-                if len(terms) == 1:
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                else:
-                    # Each term's gradient separately, to see which one drives (and gets clipped in) the update.
-                    params = [p for p in model.parameters() if p.requires_grad]
-                    for p in params:
-                        p.grad = torch.zeros_like(p)
-                    names = list(terms)
-                    for k, name in enumerate(names):
-                        grads = torch.autograd.grad(terms[name], params, retain_graph=k < len(names) - 1,
-                                                    allow_unused=True)
-                        norms = [torch.linalg.vector_norm(g) for g in grads if g is not None]
-                        parts[f"grad_{name}"] = float(torch.linalg.vector_norm(torch.stack(norms))) if norms else 0.0
-                        for p, g in zip(params, grads, strict=True):
-                            if g is not None:
-                                p.grad += g
-                    total = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
-                    parts["data_loss"], parts["clip_frac"] = float(loss.detach()), float(total > cfg.grad_clip)
-                    loss = sum(terms.values())
-                for k, v in parts.items():
-                    running_aux.setdefault(k, []).append(v)
-                opt.step()
-                sched.step()
-                running.append(float(loss.detach()))
-
+            train_loss = train_epoch(model, opt, sched, pool, cfg, gen, device)
             if epoch % cfg.eval_every and epoch != cfg.epochs:
                 continue
-            row: dict[str, float] = {"epoch": epoch, "time_s": round(time.time() - t0, 1), "train_loss": float(np.mean(running))}
-            row.update({f"train_{k}": float(np.mean(v)) for k, v in running_aux.items()})
+            row: dict[str, float] = {"epoch": epoch, "time_s": round(time.time() - t0, 1), "train_loss": train_loss}
             if val_cases:
-                preds = [predict_case(model, c, cond_val[j], norm, cfg.wall_scale, cfg.prior, device, columns=columns)
-                         for j, c in enumerate(val_cases)]
-                row.update(mean_metrics([field_metrics(p, c) for p, c in zip(preds, val_cases)], "val_"))
+                preds = predict_validation()
+                row.update(mean_metrics([field_metrics(preds[c.name], c) for c in val_cases], "val_"))
             final = dict(row)
             if writer is None:
                 writer = csv.DictWriter(log_file, fieldnames=list(row))
@@ -805,20 +638,19 @@ def train_flow(
         gp.save(out_dir / "drag_gp.npz")
         log(f"  drag GP fitted on {len(cdp_train)} training cases (noise std {gp.noise_std:.2e})")
         if val_cases:
-            true = np.array([force_rows(c, wall_forces.load_weights(cache_dir, c.name))[2][0] for c in val_cases])
+            true = np.array([pressure_forces(c, wall_forces.load_weights(cache_dir, c.name))[0] for c in val_cases])
             pred = gp.predict(cond_val)
             final["val_gp_cdp_r2"] = float(1 - ((pred - true) ** 2).sum() / ((true - true.mean()) ** 2).sum())
             final["val_gp_cdp_rmse"] = float(np.sqrt(((pred - true) ** 2).mean()))
             log(f"  drag GP on validation: Cd_p R2 {final['val_gp_cdp_r2']:.3f}, rms {final['val_gp_cdp_rmse']:.2e}")
     if val_cases and dataset_root is not None:
         log("  FluidsBench score on the validation cases...")
-        preds_by_name = {c.name: predict_case(model, c, cond_val[j], norm, cfg.wall_scale, cfg.prior, device, columns=columns)
-                         for j, c in enumerate(val_cases)}
-        bench = benchmark_validation(preds_by_name, dataset_root, cfg.split, cache_dir, log)
+        preds = predict_validation()
+        bench = benchmark_validation(preds, dataset_root, cfg.split, cache_dir, log)
         final.update({f"bench_{k}": v for k, v in bench.items()})
         log(f"  FluidsBench overall score (validation): {bench['overall_score']:.1f}")
         if gp is not None:
-            projected = {c.name: drag_projected(preds_by_name[c.name], c, wall_forces.load_weights(cache_dir, c.name),
+            projected = {c.name: drag_projected(preds[c.name], c, wall_forces.load_weights(cache_dir, c.name),
                                                 float(gp.predict(cond_val[j:j + 1])[0]))
                          for j, c in enumerate(val_cases)}
             bench_p = benchmark_validation(projected, dataset_root, cfg.split, cache_dir, log)
@@ -861,9 +693,7 @@ def run_flow_training(
     build_training_cache(data_root, cases, cfg.split, cache_dir, log=log, panels=cfg.prior_panels)
     if cfg.nearest_wall_features:
         build_wall_fields_cache(cases, cache_dir, log=log, panels=cfg.prior_panels)
-    if cfg.physics_weight > 0.0:
-        physics.build_stencil_cache(data_root, cases, cfg.split, cache_dir, log=log)
-    if cfg.force_weight > 0.0 or cfg.drag_projection:
+    if cfg.drag_projection:
         wall_forces.build_wall_force_cache(data_root, cases, cache_dir, log=log)
 
     out_dir = paths.RUNS_DIR / "flow" / (run_name or f"{cfg.split}-{time.strftime('%Y%m%d-%H%M%S')}")

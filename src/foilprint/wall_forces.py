@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -37,11 +38,17 @@ WALL_FORCE_VERSION: int = 1
 def wall_force_weights(dataset_root: str | Path, name: str) -> np.ndarray:
     """(n_wall, 2) weights giving (Cd_p, Cl_p) from wall Cp, in internal wall-node order."""
     import pyvista as pv
-    from airfrans.reorganize import reorganize
 
     folder = Path(dataset_root) / name
     mesh = pv.read(folder / f"{name}_internal.vtu")
     airfoil = pv.read(folder / f"{name}_aerofoil.vtp")
+    return wall_force_weights_from_meshes(name, mesh, airfoil)
+
+
+def wall_force_weights_from_meshes(name: str, mesh: Any, airfoil: Any) -> np.ndarray:
+    """``wall_force_weights`` from already-read meshes; reads geometry only (no CFD field)."""
+    from airfrans.reorganize import reorganize
+
     sdf = -np.asarray(mesh.point_data["implicit_distance"], dtype=np.float64)
     wall_pos = np.asarray(mesh.points[sdf <= 0.0, :2], dtype=np.float64)
     n_wall, n_af = len(wall_pos), airfoil.n_points

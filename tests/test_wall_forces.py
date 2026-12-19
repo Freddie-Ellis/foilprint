@@ -31,7 +31,7 @@ def test_weights_reproduce_airfrans_pressure_forces() -> None:
     np.testing.assert_allclose(weights.T @ cp, [cdp, clp], rtol=1e-8)
 
 
-def test_train_flow_with_force_term(tmp_path: Path) -> None:
+def test_train_flow_fits_the_drag_gp(tmp_path: Path) -> None:
     names = _synthetic_names(12, seed=31)
     cache_dir = tmp_path / "cache"
     rng = np.random.default_rng(0)
@@ -43,12 +43,10 @@ def test_train_flow_with_force_term(tmp_path: Path) -> None:
         np.save(path, rng.normal(size=(int(case.surface.sum()), 2)) * 0.01)
     shape_cfg = ShapeTrainConfig(epochs=3, batch=6, n_per_side=16, hidden=32, latent=4, eval_every=3)
     train(names, None, shape_cfg, tmp_path / "shape", cache_dir=cache_dir, device=CPU, log=lambda _: None)
-    cfg = FlowTrainConfig(prior_panels=150, width=32, depth=2, cond_hidden=16, epochs=4, cases_per_step=4, points_per_case=128,
-                          pool_points=1000, eval_every=2, force_weight=0.1)
+    cfg = FlowTrainConfig(prior_panels=150, width=32, depth=2, cond_hidden=16, epochs=4, cases_per_step=4,
+                          points_per_case=128, pool_points=1000, eval_every=2, nearest_wall_features=False)
     metrics = train_flow(names[:9], names[9:], tmp_path / "shape" / "model.pt", cfg, tmp_path / "flow", cache_dir,
                          device=CPU, log=lambda _: None)
-    assert np.isfinite(metrics["train_cdp_err_rel"]) and metrics["train_grad_force"] > 0.0
-    assert metrics["train_data_loss"] <= metrics["train_loss"]
     assert (tmp_path / "flow" / "drag_gp.npz").exists() and np.isfinite(metrics["val_gp_cdp_rmse"])
 
 

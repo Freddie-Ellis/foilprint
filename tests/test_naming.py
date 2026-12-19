@@ -4,7 +4,7 @@ import pytest
 from foilprint.naming import NACA_SLOTS, NU, naca_target, parse_case_name
 
 
-def test_five_digit_name():
+def test_five_digit_name() -> None:
     c = parse_case_name("airFoil2D_SST_43.597_5.932_3.551_3.1_1.0_18.252")
     assert c.u_inf == pytest.approx(43.597)
     assert c.aoa_deg == pytest.approx(5.932)
@@ -13,7 +13,7 @@ def test_five_digit_name():
     assert c.thickness == pytest.approx(18.252)
 
 
-def test_four_digit_name_and_reynolds():
+def test_four_digit_name_and_reynolds() -> None:
     c = parse_case_name("airFoil2D_SST_50.0_2.0_2.0_4.0_12.0")
     assert c.series == 4
     assert c.reynolds == pytest.approx(50.0 / NU)
@@ -22,7 +22,7 @@ def test_four_digit_name_and_reynolds():
 
 
 @pytest.mark.parametrize("bad", ["foo_1_2_3", "airFoil2D_SST_1_2_3", "airFoil2D_SST_1_2_3_4_0.5_6"])
-def test_rejects_bad_names(bad):
+def test_rejects_bad_names(bad: str) -> None:
     with pytest.raises(ValueError):
         parse_case_name(bad)
 

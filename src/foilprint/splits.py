@@ -55,6 +55,19 @@ def test_ids(split: str, spec: str | Path | None = None) -> set[str]:
     return set(json.loads(files[split].read_text(encoding="utf-8"))["case_ids"])
 
 
+def evaluation_cases(split: str, spec: str | Path | None = None) -> list[str]:
+    """Official FluidsBench test cases of one open split, in the split file's order.
+
+    For writing the final submission's predictions only (``predict_test``):
+    geometry and the case name may be read for these cases, never their flow
+    fields, and nothing computed from them may feed back into training or selection.
+    """
+    files = open_splits(spec)
+    if split not in files:
+        raise ValueError(f"{split!r} is not an open split: {sorted(files)}")
+    return list(json.loads(files[split].read_text(encoding="utf-8"))["case_ids"])
+
+
 def training_cases(dataset_root: str | Path, split: str, spec: str | Path | None = None) -> list[str]:
     """Official training cases for a FluidsBench split, checked against its test cases.
 

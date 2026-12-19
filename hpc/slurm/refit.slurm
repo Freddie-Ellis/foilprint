@@ -9,11 +9,11 @@
 ##SBATCH --qos=scavenger
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-# TODO: same core count as flow_task.slurm.
-#SBATCH --cpus-per-task=32
+# Same core count as flow_task.slurm.
+#SBATCH --cpus-per-task=16
 #SBATCH --mem=48G
-# TODO: set from time_steps.slurm's estimate x 1.25, plus margin.
-#SBATCH --time=16:00:00
+# 6.8 h x 1.25 (all five folds' training data) = 8.5 h at 16 threads, plus margin.
+#SBATCH --time=13:00:00
 #SBATCH --output=slurm-%j-refit.out
 
 set -euo pipefail

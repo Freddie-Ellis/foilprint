@@ -18,20 +18,17 @@ from typing import Any
 import torch
 
 from . import paths, splits
-from .flow_data import cache_path, load_case
 from .models.flow import FiLMFlowNet
 from .train_flow import (
     N_OUT,
     FlowNorm,
     FlowTrainConfig,
-    PriorKind,
     benchmark_validation,
     conditions,
     encode_shapes,
     load_flow_case,
     model_columns,
     predict_case,
-    prior_prediction,
 )
 
 # ------------------------------------------------------------ settings
@@ -49,16 +46,7 @@ def score_saved_model(
     """Predict the model's validation cases and score them; writes ``benchmark.json``."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     state: dict[str, Any] = torch.load(model_dir / "model.pt", map_location=device, weights_only=False)
-    raw_cfg = dict(state["config"])
-    if "wall_scale" not in raw_cfg:  # trained before the wall factor: plain velocity output
-        raw_cfg["wall_scale"] = 0.0
-    if "prior" not in raw_cfg:  # trained before the law-of-the-wall prior: inviscid panel prior
-        raw_cfg["prior"] = "panel"
-    if "nearest_wall_features" not in raw_cfg:  # trained before the nearest-wall inputs existed
-        raw_cfg["nearest_wall_features"] = False
-    if "prior_panels" not in raw_cfg:  # trained before the panel count was a setting: 150 per side
-        raw_cfg["prior_panels"] = 150
-    cfg = FlowTrainConfig(**raw_cfg)
+    cfg = FlowTrainConfig.from_saved(state["config"])
     val_names: list[str] = state["val_cases"]
     if not val_names:
         raise ValueError(f"{model_dir} has no validation cases (all-case refit?)")
@@ -80,17 +68,6 @@ def score_saved_model(
     result = benchmark_validation(preds, data_root, cfg.split, cache_dir)
     (model_dir / "benchmark.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
-
-
-def score_prior(
-    val_names: list[str], prior: PriorKind, split: splits.SplitId = "full",
-    data_root: Path = DATA_ROOT, cache_dir: Path = CACHE_DIR,
-) -> dict[str, float]:
-    """FluidsBench score of a physics prior alone (no network) on training cases, for ablations."""
-    if set(val_names) & splits.test_ids(split):
-        raise splits.LeakageError("cases include test cases")
-    preds = {n: prior_prediction(load_case(cache_path(cache_dir, n), n), prior) for n in val_names}
-    return benchmark_validation(preds, data_root, split, cache_dir)
 
 
 def print_table(results: dict[str, dict[str, float]]) -> None:

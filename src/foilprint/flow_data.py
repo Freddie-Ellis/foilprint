@@ -113,22 +113,34 @@ def prior_fields(
     return prior, yplus, bl_frac
 
 
+def read_meshes(dataset_root: str | Path, name: str) -> tuple[Any, Any]:
+    """One case's internal mesh and airfoil curve, as PyVista datasets (``_internal.vtu``, ``_aerofoil.vtp``)."""
+    import pyvista as pv
+
+    folder = Path(dataset_root) / name
+    return pv.read(folder / f"{name}_internal.vtu"), pv.read(folder / f"{name}_aerofoil.vtp")
+
+
 def read_case(
     dataset_root: str | Path, name: str, with_targets: bool, panels: int = PRIOR_PANELS_PER_SIDE
 ) -> CaseArrays:
-    """Read one case's mesh and compute its panel prior.
+    """Read one case's mesh and compute its panel prior (``case_from_meshes``)."""
+    mesh, airfoil = read_meshes(dataset_root, name)
+    return case_from_meshes(name, mesh, airfoil, with_targets, panels)
 
-    With ``with_targets=False`` the CFD fields are not converted or returned,
-    and the wall is found from the wall distance, not from the velocity.
+
+def case_from_meshes(
+    name: str, mesh: Any, airfoil: Any, with_targets: bool, panels: int = PRIOR_PANELS_PER_SIDE
+) -> CaseArrays:
+    """Network inputs and panel prior of one case from its meshes (``read_meshes``).
+
+    With ``with_targets=False`` no CFD field is read: only the mesh points, the
+    wall distance (``implicit_distance``) and the airfoil normals, and the wall
+    is found from the wall distance, not from the velocity.
     """
-    import pyvista as pv
     from airfrans.reorganize import reorganize
 
     case = parse_case_name(name)
-    folder = Path(dataset_root) / name
-    mesh = pv.read(folder / f"{name}_internal.vtu")
-    airfoil = pv.read(folder / f"{name}_aerofoil.vtp")
-
     position = np.asarray(mesh.points[:, :2], dtype=np.float64)
     sdf = np.maximum(-np.asarray(mesh.point_data["implicit_distance"], dtype=np.float64), 0.0)
     surface = sdf <= 0.0
@@ -338,10 +350,6 @@ def build_training_cache(
             for i, _ in enumerate(pool.map(fn, todo, chunksize=4), 1):
                 if log is not None and (i % 50 == 0 or i == len(todo)):
                     log(f"flow cache (p{panels}, {what}): {i}/{len(todo)} cases")
-
-
-def load_cases(names: list[str], cache_dir: Path, panels: int = PRIOR_PANELS_PER_SIDE) -> dict[str, CaseArrays]:
-    return {n: load_case(cache_path(cache_dir, n, panels), n) for n in names}
 
 
 def reprior_case(case: CaseArrays, panels: int) -> CaseArrays:

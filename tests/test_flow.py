@@ -298,53 +298,14 @@ def test_train_flow_with_nearest_wall_features(tmp_path: Path) -> None:
     assert feature_columns([], nearest_wall=False) == list(range(len(BASE_FEATURE_NAMES)))
 
 
-def test_case_pressure_weights_match_relative_errors() -> None:
-    from foilprint.train_flow import case_pressure_weights, point_cp_weights
-
-    ms = np.array([[1.0, 4.0], [4.0, 1.0], [16.0, 16.0]])
-    w = case_pressure_weights(ms, 1.0)
-    np.testing.assert_allclose(w.mean(axis=0), [1.0, 1.0], rtol=1e-6)
-    # Power 1: weight * mean square is the same for every case, so squared error counts relative to case size.
-    prod = w * ms
-    np.testing.assert_allclose(prod / prod[0], np.ones_like(prod), rtol=1e-6)
-    np.testing.assert_allclose(case_pressure_weights(ms, 0.0), np.ones_like(ms))
-    w_half = case_pressure_weights(ms, 0.5)
-    assert w[0, 0] / w[2, 0] > w_half[0, 0] / w_half[2, 0] > 1.0  # the half power is a milder version
-
-    pool = Pool(torch.zeros(3, 4, 2), torch.zeros(3, 4, 4), torch.zeros(3, 4, dtype=torch.bool),
-                torch.ones(3, dtype=torch.long), torch.zeros(3, 2), cp_weight=torch.as_tensor(w))
-    wall = torch.tensor([[True, False, False, False], [False, True, False, False]])
-    pw = point_cp_weights(pool, torch.tensor([0, 2]), wall)
-    torch.testing.assert_close(pw, torch.tensor([[w[0, 0], w[0, 1], w[0, 1], w[0, 1]],
-                                                 [w[2, 1], w[2, 0], w[2, 1], w[2, 1]]]))
-
-    # In the loss only the Cp channel is weighted.
-    cfg = FlowTrainConfig()
-    pred, target = torch.zeros(1, 2, 4), torch.zeros(1, 2, 4)
-    target[0, :, 2] = torch.tensor([1.0, 3.0])
-    target[0, :, 0] = 1.0
-    no_wall = torch.zeros(1, 2, dtype=torch.bool)
-    _, plain = flow_loss(pred, target, no_wall, cfg)
-    _, weighted = flow_loss(pred, target, no_wall, cfg, cp_w=torch.tensor([[1.0, 0.0]]))
-    assert plain["cp"] == pytest.approx(5.0) and weighted["cp"] == pytest.approx(1.0)
-    assert plain["u"] == weighted["u"]
-
-
-def test_train_flow_with_case_pressure_weights(tmp_path: Path) -> None:
-    names = _synthetic_names(10, seed=14)
-    cache_dir = tmp_path / "cache"
-    for i, n in enumerate(names):
-        save_case(cache_path(cache_dir, n), _synthetic_case(n, i))
-    shape_cfg = ShapeTrainConfig(epochs=3, batch=5, n_per_side=16, hidden=32, latent=4, eval_every=3)
-    train(names, None, shape_cfg, tmp_path / "shape", cache_dir=cache_dir, device=CPU, log=lambda _: None)
-    cfg = FlowTrainConfig(prior_panels=150, drag_projection=False, width=32, depth=2, cond_hidden=16, epochs=4, cases_per_step=4,
-                          points_per_case=128, pool_points=1000, eval_every=2, nearest_wall_features=False,
-                          case_pressure_power=1.0)
-    lines: list[str] = []
-    metrics = train_flow(names[:8], names[8:], tmp_path / "shape" / "model.pt", cfg, tmp_path / "flow",
-                         cache_dir, device=CPU, log=lines.append)
-    assert np.isfinite(metrics["val_p_rel_l2"])
-    assert any("per-case Cp weights" in line for line in lines)
+def test_saved_configs_load_with_legacy_and_retired_settings() -> None:
+    old = FlowTrainConfig.from_saved({"split": "full", "physics_weight": 0.0, "force_weight": 0.0,
+                                      "physics_pool_centres": 512})
+    assert old.wall_scale == 0.0 and old.prior == "panel" and old.prior_panels == 150
+    current = FlowTrainConfig().model_dump()
+    assert FlowTrainConfig.from_saved(current) == FlowTrainConfig()
+    with pytest.raises(ValueError, match="retired"):
+        FlowTrainConfig.from_saved({"physics_weight": 0.1})
 
 
 def test_reprior_case_changes_only_the_prior(tmp_path: Path) -> None:

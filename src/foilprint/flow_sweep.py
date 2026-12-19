@@ -26,8 +26,10 @@ folds (training cases only; see ``benchmark_score``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import sys
 import tomllib
 from pathlib import Path
@@ -39,10 +41,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from . import paths, splits
 from .cfd_loads import cfd_loads
 from .flow_data import build_training_cache, build_wall_fields_cache
-from .physics import build_stencil_cache
 from .wall_forces import build_wall_force_cache
 from .train_flow import FlowTrainConfig, shape_fold_encoder, train_flow
 from .train_shape import ShapeTrainConfig, run_shape_training
+
+# The refit's copy of its shape encoder, next to its model.pt (``refit``; read by ``predict_test``).
+SHAPE_ENCODER_FILE: str = "shape_encoder.pt"
 
 
 class Candidate(BaseModel):
@@ -115,9 +119,7 @@ def prepare(sweep: SweepConfig, log: splits.Log = print) -> None:
         if any(sweep.flow_config(c).nearest_wall_features and sweep.flow_config(c).prior_panels == panels
                for c in sweep.candidates):
             build_wall_fields_cache(cases, paths.CACHE_DIR, workers=_workers(), log=log, panels=panels)
-    if any(sweep.flow_config(c).physics_weight > 0.0 for c in sweep.candidates):
-        build_stencil_cache(paths.DATASET_ROOT, cases, sweep.split, paths.CACHE_DIR, workers=_workers(), log=log)
-    if any(sweep.flow_config(c).force_weight > 0.0 or sweep.flow_config(c).drag_projection for c in sweep.candidates):
+    if any(sweep.flow_config(c).drag_projection for c in sweep.candidates):
         build_wall_force_cache(paths.DATASET_ROOT, cases, paths.CACHE_DIR, workers=_workers(), log=log)
     cfd_loads(paths.DATASET_ROOT, cases, sweep.split, paths.CACHE_DIR / f"cfd_loads_{sweep.split}.json", log)
     if (sweep.shape_dir / "final" / "model.pt").exists():
@@ -197,8 +199,16 @@ def refit(sweep: SweepConfig, log: splits.Log = print) -> dict[str, float]:
     candidate = next(c for c in sweep.candidates if c.name == selection["chosen"])
     cases = splits.training_cases(paths.DATASET_ROOT, sweep.split)
     log(f"refit {candidate.name} on all {len(cases)} training cases")
-    return train_flow(cases, None, sweep.shape_dir / "final" / "model.pt", sweep.flow_config(candidate),
-                      sweep.out_dir / "final" / candidate.name, paths.CACHE_DIR, log=log)
+    encoder = sweep.shape_dir / "final" / "model.pt"
+    out_dir = sweep.out_dir / "final" / candidate.name
+    metrics = train_flow(cases, None, encoder, sweep.flow_config(candidate), out_dir, paths.CACHE_DIR, log=log)
+    # The submission needs the encoder too; model.pt only records its path on this machine. ``pack`` puts this
+    # copy in the models archive, and ``predict_test`` checks it against the digest recorded here.
+    shutil.copyfile(encoder, out_dir / SHAPE_ENCODER_FILE)
+    digest = hashlib.sha256((out_dir / SHAPE_ENCODER_FILE).read_bytes()).hexdigest()
+    (out_dir / "shape_encoder.json").write_text(
+        json.dumps({"source": str(encoder), "sha256": digest}, indent=2), encoding="utf-8")
+    return metrics
 
 
 def results_markdown(sweep: SweepConfig, summary: dict[str, Any]) -> str:
