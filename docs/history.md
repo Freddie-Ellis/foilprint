@@ -568,6 +568,7 @@ Of the 200 predictions, 196 are bit-identical to the earlier ones and the other 
 
 The submitted model (section 21, drag projection on) was scored once by FluidsBench's evaluator on the 200 test cases,
 on 23 December 2026.
+An earlier start of the same evaluation was stopped at 101 of 200 cases, before it gave a score.
 
 | | Test | 5-fold mean, same setting |
 |---|---|---|

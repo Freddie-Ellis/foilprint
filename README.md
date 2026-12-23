@@ -1,5 +1,7 @@
 # foilprint
 
+**Project page: [foilprint on pinnit](https://freddie-ellis.github.io/pinnit-site/projects/foilprint.html)**
+
 A FluidsBench AirfRANS entry built around a **physics-augmented shape latent**:
 a multi-task autoencoder compresses each airfoil's outline into a small vector
 `z` (its "foilprint"), trained to also predict its NACA parameters, its
