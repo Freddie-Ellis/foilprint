@@ -64,10 +64,9 @@ OUTPUT_ID, CURVE_INPUT_ID, DOMAIN_INPUT_ID = "native-domain-velocity-pressure", 
 OUTLINE_ENTITY, CURVE_ENTITY, DOMAIN_ENTITY = "outline_points", "airfoil_curve_points", "domain_points"
 
 RECORD_NOTE: str = (
-    "AI assistance: this entry was developed with Anthropic's Claude, used through Claude Code. Claude wrote much"
-    " of the code, tests and documentation, helped design and analyse the experiments, ran the test predictions "
-    "and drafted this record. The submitter directed the work, chose what to run, ran the cluster and Kaggle "
-    "training jobs and the official evaluation, and is responsible for the result. "
+    "The submitter led the project, chose the methods and experiments, ran the training and the official evaluation, "
+    "and is responsible for the result. AI assistance: Anthropic's Claude (Claude Code) wrote the code and drafted the "
+    "documentation, with input on the method and analysis. "
     "Test cases were not used for training, normalisation, model selection or early stopping; every design choice"
     " was made on validation folds of the 800 official training cases."
 )
@@ -510,8 +509,8 @@ def run_submission(
         "result_revision": {"series_id": submission_id.rsplit("-v", 1)[0], "version": 1, "supersedes": None,
                             "change_summary": "First submission."},
         "participant": {
-            "model": MODEL_NAME, "model_type": "Physics prior neural field",
-            "model_types": ["Physics prior neural field", "Autoencoder", "Gaussian process"],
+            "model": MODEL_NAME, "model_type": "Shape encoder - panel prior - FiLM MLP",
+            "model_types": ["Shape encoder - panel prior - FiLM MLP", "Autoencoder", "Gaussian process"],
             "training_regime": "from_scratch", "target_data_used": "official_train",
             "external_pretraining": False, "pretraining_data": [],
             "methodology": methodology(m, sweep, compute, training, timing),
