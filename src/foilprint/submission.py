@@ -46,7 +46,7 @@ SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_full.toml"
 ENTRY_DIR: Path = paths.RUNS_DIR / "submission" / "full-sweep2"
 SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"
 SUBMISSION_ID: str = "foilprint-full-v1"
-MODEL_NAME: str = "foilprint"
+MODEL_NAME: str = "foilprint (shape encoder + panel prior + FiLM MLP)"  # the leaderboard shows this
 SUBMITTER_NAME: str | None = "Freddie Ellis"
 INSTITUTION: str | None = "pinnit"
 RESULT_LICENSE: str | None = "CC-BY-4.0"  # credit required, any use allowed
@@ -509,8 +509,8 @@ def run_submission(
         "result_revision": {"series_id": submission_id.rsplit("-v", 1)[0], "version": 1, "supersedes": None,
                             "change_summary": "First submission."},
         "participant": {
-            "model": MODEL_NAME, "model_type": "Shape encoder - panel prior - FiLM MLP",
-            "model_types": ["Shape encoder - panel prior - FiLM MLP", "Autoencoder", "Gaussian process"],
+            "model": MODEL_NAME, "model_type": "Coordinate network",
+            "model_types": ["Coordinate network", "MLP", "Physics-guided", "Autoencoder", "Gaussian process"],
             "training_regime": "from_scratch", "target_data_used": "official_train",
             "external_pretraining": False, "pretraining_data": [],
             "methodology": methodology(m, sweep, compute, training, timing),
