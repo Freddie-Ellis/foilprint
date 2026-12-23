@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 
 _TWO_PI = 2.0 * np.pi
 _R_MIN = 1e-12
@@ -135,6 +136,30 @@ class PanelSolution:
             v_local = beta * self.q + self.gamma * log_r
             out[i:i + chunk] = self.freestream + (u_local @ t + v_local @ n) / _TWO_PI
         return out
+
+    @torch.no_grad()
+    def velocity_on(self, device: torch.device, points: np.ndarray, chunk: int = 8192) -> np.ndarray:
+        """``velocity`` computed with PyTorch on ``device``: the same formulas, also in double precision."""
+
+        def tensor(a: np.ndarray) -> torch.Tensor:
+            return torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64, device=device)
+
+        start, t, n = tensor(self.nodes[:-1]), tensor(self.tangents), tensor(self.normals)
+        length, q, freestream = tensor(self.lengths), tensor(self.q), tensor(self.freestream)
+        out: list[torch.Tensor] = []
+        for p in tensor(np.asarray(points)[:, :2]).split(chunk):
+            rx = p[:, 0, None] - start[None, :, 0]
+            ry = p[:, 1, None] - start[None, :, 1]
+            xl = rx * t[:, 0] + ry * t[:, 1]
+            yl = rx * n[:, 0] + ry * n[:, 1]
+            r1sq = (xl * xl + yl * yl).clamp_min(_R_MIN**2)
+            r2sq = ((xl - length) ** 2 + yl * yl).clamp_min(_R_MIN**2)
+            log_r = 0.5 * torch.log(r1sq / r2sq)
+            beta = torch.atan2(length * yl, xl * (xl - length) + yl * yl)
+            u_local = log_r * q - self.gamma * beta
+            v_local = beta * q + self.gamma * log_r
+            out.append(freestream + (u_local @ t + v_local @ n) / _TWO_PI)
+        return torch.cat(out).cpu().numpy()
 
     def pressure(self, points: np.ndarray, chunk: int = 4096) -> np.ndarray:
         """Kinematic gauge pressure p/rho (m^2/s^2), freestream = 0, like AirfRANS."""

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -172,6 +173,56 @@ def test_train_flow_end_to_end(tmp_path: Path) -> None:
     assert state["val_cases"] == val_names and not set(state["train_cases"]) & set(val_names)
 
 
+class _Killed(Exception):
+    """Stands in for a job killed at its time limit."""
+
+
+def test_resumed_training_matches_an_uninterrupted_run(tmp_path: Path) -> None:
+    names = _synthetic_names(16, seed=11)
+    cache_dir = tmp_path / "cache"
+    for i, n in enumerate(names):
+        save_case(cache_path(cache_dir, n), _synthetic_case(n, i))
+    shape_cfg = ShapeTrainConfig(epochs=5, batch=8, n_per_side=16, hidden=32, latent=4, eval_every=5)
+    train(names, None, shape_cfg, tmp_path / "shape", cache_dir=cache_dir, device=CPU, log=lambda _: None)
+    cfg = FlowTrainConfig(prior_panels=150, drag_projection=False, width=32, depth=2, cond_hidden=16, epochs=12,
+                          cases_per_step=4, points_per_case=256, pool_points=1000, eval_every=4)
+    encoder = tmp_path / "shape" / "model.pt"
+
+    def run(out: Path, log: Callable[[str], None] = lambda _: None) -> dict[str, float]:
+        return train_flow(names[:12], names[12:], encoder, cfg, out, cache_dir, device=CPU, log=log,
+                          checkpoint_every=3)
+
+    whole = run(tmp_path / "whole")
+
+    def kill_at_epoch_8(line: str) -> None:
+        if line.strip().startswith("epoch 8 "):
+            raise _Killed
+    with pytest.raises(_Killed):
+        run(tmp_path / "resumed", kill_at_epoch_8)  # last checkpoint: epoch 6
+    assert torch.load(tmp_path / "resumed" / "checkpoint.pt", weights_only=False)["epoch"] == 6
+    lines: list[str] = []
+    resumed = run(tmp_path / "resumed", lines.append)
+
+    assert any("resumed from checkpoint.pt at epoch 6" in line for line in lines)
+    a = torch.load(tmp_path / "whole" / "model.pt", weights_only=False)["model"]
+    b = torch.load(tmp_path / "resumed" / "model.pt", weights_only=False)["model"]
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert {k: v for k, v in whole.items() if k != "time_s"} == {k: v for k, v in resumed.items() if k != "time_s"}
+    log_epochs = (tmp_path / "resumed" / "log.csv").read_text(encoding="utf-8").splitlines()[1:]
+    assert [row.split(",")[0] for row in log_epochs] == ["4", "8", "12"]
+    assert not (tmp_path / "resumed" / "checkpoint.pt").exists()
+
+
+def test_checkpoint_from_another_config_is_refused(tmp_path: Path) -> None:
+    from foilprint.train_flow import load_checkpoint, save_checkpoint
+    cfg = FlowTrainConfig(epochs=12)
+    save_checkpoint(tmp_path / "checkpoint.pt", {"config": cfg.model_dump(), "train_cases": ["a"]})
+    assert load_checkpoint(tmp_path / "checkpoint.pt", cfg, ["a"]) is not None
+    with pytest.raises(ValueError, match="different config"):
+        load_checkpoint(tmp_path / "checkpoint.pt", FlowTrainConfig(epochs=13), ["a"])
+    assert load_checkpoint(tmp_path / "missing.pt", cfg, ["a"]) is None
+
+
 def test_train_flow_without_wall_only_inputs(tmp_path: Path) -> None:
     from foilprint.train_flow import WALL_ONLY_FEATURES, feature_columns
 
@@ -325,3 +376,13 @@ def test_reprior_case_changes_only_the_prior(tmp_path: Path) -> None:
         np.testing.assert_allclose(fine.yplus_est, yplus.astype(np.float32))
         assert reprior_case(base, PRIOR_PANELS_PER_SIDE).prior.shape == base.prior.shape
     assert not cache_path(tmp_path, names[0], 60) == cache_path(tmp_path, names[0])
+
+
+def test_per_case_scores_are_written(tmp_path: Path) -> None:
+    from foilprint.train_flow import PER_CASE_COLUMNS, write_per_case
+    name = _synthetic_names(1, seed=3)[0]
+    case = {k: 1.5 for k in PER_CASE_COLUMNS} | {"case_id": name, "profiles_pred": [], "profiles_true": []}
+    write_per_case(tmp_path / "val_cases.csv", [case])
+    header, row = (tmp_path / "val_cases.csv").read_text(encoding="utf-8").splitlines()
+    assert header.split(",") == list(PER_CASE_COLUMNS)
+    assert row.startswith(name + ",") and "profiles" not in header

@@ -1,0 +1,544 @@
+"""Write the FluidsBench entry files that go with the test predictions.
+
+Run after ``final_training`` and ``predict_test``, with the sacct record saved from Iridis (see
+``compute_accounting``). Fill in the settings block, then:
+
+    python -m foilprint.submission
+
+Into ``ENTRY_DIR`` (``predict_test``'s output folder, next to ``predictions/``) it writes:
+
+* ``entry.json``: which submission and split this is;
+* ``package-config.json``: method, parameter counts, training compute, checkpoint digests and inference timing;
+* ``discretization-cases.jsonl``: the point counts of every test case, in the official order.
+
+The training compute is that of the submitted model: its shape encoder and flow network, timed by ``final_training``. The
+cross-validation, data preparation and unused CPU refit on Iridis are stated in the notes, not added to it.
+
+Counts, digests, timings and compute are read from the artefacts themselves, not typed in. ``scripts/airfrans.py
+package`` (Linux) runs FluidsBench's full contributor validation on them; ``tests/test_submission.py`` checks the same
+records against its JSON schemas. No score or test-case truth is read here.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import statistics
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from . import drag_gp, paths, splits, wall_forces
+from .compute_accounting import StageCompute, read_jobs, stage_compute
+from .flow_data import BASE_FEATURE_NAMES, NEAREST_WALL_FEATURES
+from .final_training import ENCODER_STAGE, FLOW_STAGE, TIMING_FILE
+from .flow_sweep import SweepConfig, load_sweep
+from .train_flow import FlowTrainConfig, load_encoder
+from .train_shape import ShapeTrainConfig
+
+Json = dict[str, Any]
+
+# ------------------------------------------------------------ settings
+SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_full.toml"
+ENTRY_DIR: Path = paths.RUNS_DIR / "submission" / "full-sweep2"
+SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"
+SUBMISSION_ID: str = "foilprint-full-v1"
+MODEL_NAME: str = "foilprint"
+SUBMITTER_NAME: str | None = "Freddie Ellis"
+INSTITUTION: str | None = "pinnit"
+RESULT_LICENSE: str | None = "CC-BY-4.0"  # credit required, any use allowed
+PAPER_URL: str = "https://freddie-ellis.github.io/pinnit-site/projects/foilprint.html"  # the project page
+# ---------------------------------------------------------------------
+
+# CPU of each Iridis node, as the jobs' own lscpu line recorded it (hpc/env.sh). A stage that ran on any other node
+# is refused until its log has been checked and the node added here.
+NODE_CPUS: dict[str, str] = {f"red{n}": "EPYC 9654" for n in (6081, 6082, 6083, 6084, 6085)}
+
+FLOW, ENCODER, HEADS, GP = "flow-network", "shape-encoder", "shape-training-heads", "drag-gp"
+DOMAIN_SUPPORT, CURVE_SUPPORT = "two-dimensional-domain-native", "airfoil-curve-native"
+FORCE_SUPPORT = "airfoil-force-coefficients-native"
+OUTPUT_ID, CURVE_INPUT_ID, DOMAIN_INPUT_ID = "native-domain-velocity-pressure", "airfoil-geometry", "domain-points"
+OUTLINE_ENTITY, CURVE_ENTITY, DOMAIN_ENTITY = "outline_points", "airfoil_curve_points", "domain_points"
+
+RECORD_NOTE: str = (
+    "AI assistance: this entry was developed with Anthropic's Claude, used through Claude Code. Claude wrote much"
+    " of the code, tests and documentation, helped design and analyse the experiments, ran the test predictions "
+    "and drafted this record. The submitter directed the work, chose what to run, ran the cluster and Kaggle "
+    "training jobs and the official evaluation, and is responsible for the result. "
+    "Test cases were not used for training, normalisation, model selection or early stopping; every design choice"
+    " was made on validation folds of the 800 official training cases."
+)
+
+
+@dataclass
+class Model:
+    """The refit model's files, as ``predict_test`` loaded them."""
+
+    flow_cfg: FlowTrainConfig
+    shape_cfg: ShapeTrainConfig
+    train_cases: list[str]
+    parameters: dict[str, int]  # component id -> count
+    checkpoints: Json  # checkpoints.json
+
+
+def load_model(checkpoints: Json) -> Model:
+    """Configs and exact parameter counts, read from the checkpoint files the predictions used."""
+    if "drag_gp" not in checkpoints:
+        raise ValueError("the predictions did not use the drag projection; this record describes a model that does")
+    flow: Json = torch.load(checkpoints["flow_model"]["path"], map_location="cpu", weights_only=False)
+    encoder, shape = load_encoder(Path(checkpoints["shape_encoder"]["path"]), torch.device("cpu"))
+    gp = drag_gp.DragGP.load(Path(checkpoints["drag_gp"]["path"]))
+    in_encoder = sum(p.numel() for p in encoder.encoder.parameters())
+    return Model(
+        flow_cfg=FlowTrainConfig.from_saved(flow["config"]), shape_cfg=ShapeTrainConfig(**shape["config"]),
+        train_cases=flow["train_cases"], checkpoints=checkpoints,
+        parameters={
+            FLOW: sum(t.numel() for t in flow["model"].values()),
+            ENCODER: in_encoder,
+            HEADS: sum(p.numel() for p in encoder.parameters()) - in_encoder,
+            GP: len(gp.theta),
+        },
+    )
+
+
+# ------------------------------------------------------------- methodology
+
+
+def architecture(m: Model) -> Json:
+    f, s, n = m.flow_cfg, m.shape_cfg, m.parameters
+    total = sum(n.values())
+    outline = 2 * s.n_per_side
+    latent = [ENCODER, FLOW, GP]
+
+    def component(cid: str, family: str, role: str, description: str) -> Json:
+        return {"id": cid, "family": family, "role": role, "description": description, "parameter_count": n[cid]}
+
+    def setting(sid: str, components: list[str], value: int | float | str, description: str) -> Json:
+        return {"id": sid.replace("_", "-"), "component_ids": components, "name": sid, "value": value,
+                "description": description}
+
+    def feature(fid: str, components: list[str], domain: str, count: int, description: str) -> Json:
+        return {"id": fid.replace("_", "-"), "component_ids": components, "name": fid, "domain": domain,
+                "component_count": count, "description": description}
+
+    return {
+        "description": (
+            "A physics prior corrected by a small network. A Hess-Smith panel method with a law of the wall boundary "
+            "layer gives velocity and pressure at every mesh point. A shape encoder compresses the airfoil outline "
+            f"to {s.latent} numbers, which with angle of attack and Reynolds number condition, through FiLM scales "
+            "and shifts, a network that predicts, at each point, the correction to the prior. A Gaussian process predicts "
+            "each case's pressure drag, and the wall pressure is moved by the smallest amount that matches it at "
+            f"unchanged lift. {n[FLOW] + n[ENCODER] + n[GP]:,} of the {total:,} parameters are used for prediction; "
+            "the other shape autoencoder parts are used in training only."
+        ),
+        "total_parameter_count": total,
+        "parameter_count_basis": "exact",
+        "submitter_trainable_parameter_count": total,
+        "components": [
+            component(FLOW, "FiLM conditioned residual MLP", "Predicts the correction to the physics prior.",
+                      f"{f.depth} residual layers of width {f.width}, h + GELU((1 + gamma) W h + beta), applied to "
+                      f"each mesh point separately. A generator MLP with {f.cond_hidden} hidden units maps the "
+                      "case's condition to gamma and beta for every layer. Velocity corrections are multiplied by "
+                      f"d / (d + {f.wall_scale:g}), d being wall distance in chords, so velocity is exactly zero on the wall. A "
+                      "fourth output, turbulent viscosity, only helps training."),
+            component(ENCODER, "MLP encoder", "Compresses the airfoil outline into the shape latent.",
+                      f"MLP from {outline} outline points (x, y) to {s.latent} numbers, {s.hidden} hidden units in "
+                      "two layers. Frozen while the flow network trains."),
+            component(HEADS, "MLP decoder and prediction heads",
+                      "Training only: stored in the encoder checkpoint, not run for prediction.",
+                      "Reconstruct the outline and predict NACA parameters, the panel method's lift curve and CFD "
+                      "lift and drag from the latent, so that it carries aerodynamic information. The NACA head's "
+                      f"5 digit reflex output had loss weight {s.weights['reflex']:g}."),
+            component(GP, "Exact Gaussian process", "Predicts pressure drag for the drag projection.",
+                      "Squared exponential kernel with one length scale per input. The count is its fitted "
+                      "hyperparameters (length scales, amplitude, noise). It also stores its training inputs and "
+                      f"one weight for each of the {len(m.train_cases)} training cases, which are not counted."),
+        ],
+        "key_hyperparameters": [
+            setting("flow_width", [FLOW], f.width, "Hidden width of the flow network."),
+            setting("flow_depth", [FLOW], f.depth, "Number of FiLM conditioned residual layers."),
+            setting("latent_size", [ENCODER, HEADS], s.latent, "Size of the shape latent."),
+            setting("prior_panels_per_side", [FLOW], f.prior_panels, "Panels per airfoil side in the panel method."),
+            setting("wall_fraction", [FLOW], f.wall_fraction,
+                    "Share of each training sample drawn from wall and near wall points; chosen by 5 fold "
+                    "cross validation."),
+            setting("wall_weight", [FLOW], f.wall_weight, "Loss weight on wall and near wall points."),
+        ],
+        "input_features": [
+            feature("airfoil_outline", [ENCODER], "curve", 2,
+                    f"x, y of {outline} outline points generated from the NACA parameters in the case name."),
+            feature("shape_latent", [FLOW, GP], "case", s.latent, "The shape encoder's output."),
+            feature("flow_condition", [FLOW, GP], "case", 2, "Angle of attack (degrees) and log10 Reynolds number."),
+            feature("mesh_and_prior", [FLOW], "domain", len(BASE_FEATURE_NAMES),
+                    "Position, wall distance and its log, wall normal and on wall flag (wall points only), prior "
+                    "velocity and Cp, estimated log10 y+, and boundary layer fraction."),
+            feature("nearest_wall", [FLOW], "domain", len(NEAREST_WALL_FEATURES),
+                    "At the nearest wall point: outward normal, log10 curvature, signed surface position, and the "
+                    "panel method's Cp and tangential speed."),
+        ],
+        "predicted_fields": [
+            {"field_id": f"{DOMAIN_SUPPORT}.U", "domain": "domain", "component_count": 2,
+             "component_ids": [ENCODER, FLOW], "production": "direct_model_output",
+             "description": "Cartesian velocity on every native 2D flow domain point: prior plus network correction."},
+            {"field_id": f"{DOMAIN_SUPPORT}.p", "domain": "domain", "component_count": 1, "component_ids": latent,
+             "production": "direct_model_output",
+             "description": "Kinematic pressure on every native 2D flow domain point: prior plus network correction, "
+                            "with the drag projection applied on wall points."},
+            {"field_id": f"{CURVE_SUPPORT}.p", "domain": "curve", "component_count": 1, "component_ids": latent,
+             "production": "derived_from_model_output",
+             "description": "The domain pressure at the native surface points, reordered onto the airfoil curve by "
+                            "the official evaluator."},
+        ],
+    }
+
+
+def gpu_model(hardware: Json) -> str:
+    """The GPU's name without its vendor, as ``torch`` reported it (e.g. "NVIDIA T500", "Tesla T4")."""
+    if "gpu" not in hardware:
+        raise ValueError("this was timed on a CPU; the record describes single-GPU runs")
+    return hardware["gpu"].removeprefix("NVIDIA ")
+
+
+def final_compute(training: Json, stage: str, notes: str) -> Json:
+    """One final-training stage's compute record, from ``final_training``'s own timer on its one GPU."""
+    hw, hours = training["hardware"], training["stages"][stage]["wall_seconds"] / 3600
+    return {
+        "hardware": f"1 x NVIDIA {gpu_model(hw)}, {hw['cpu_model']} ({hw['logical_cpus']} logical CPUs); "
+                    f"{hw['platform']}. Python {hw['python']}, PyTorch {hw['torch']}.",
+        "accelerator": {"type": "gpu", "vendor": "NVIDIA", "model": gpu_model(hw)},
+        "hardware_identity_basis": "machine_recorded",
+        "devices_per_job": 1, "max_concurrent_device_count": 1,
+        "campaign_wall_time_hours": round(hours, 4), "aggregate_device_hours": round(hours, 4),
+        "measurement_basis": "measured", "cost_scope": "final_training",
+        "measurement_notes": "Wall time of the training process's own timer, on one GPU. " + notes,
+    }
+
+
+def separate_compute_note(sweep: SweepConfig, compute: dict[str, StageCompute]) -> str:
+    """The Iridis work that is not in the training totals, in core hours from Slurm's records."""
+    unknown = sorted({n for c in compute.values() for n in c.nodes} - set(NODE_CPUS))
+    if unknown:
+        raise ValueError(f"CPU model not recorded for nodes {unknown}: check their job logs, then add to NODE_CPUS")
+    cpus = " and ".join(sorted({NODE_CPUS[n] for c in compute.values() for n in c.nodes}))
+    prepare, folds, refit = compute["fp_prepare"], compute["fp_flow"], compute["fp_refit"]
+    return (
+        f"Done separately and not included: {sweep.k} fold cross validation of {len(sweep.candidates)} settings "
+        f"({len(sweep.tasks())} runs, {folds.core_hours:,.0f} CPU core hours, including tasks that hit the time limit), "
+        f"which chose the setting used here; data preparation with the cross validation's shape encoders "
+        f"({prepare.core_hours:,.0f} core hours), whose cached physics priors and point features this training "
+        f"reads; and a first version of this final training on CPU ({refit.core_hours:,.0f} core hours), replaced by "
+        f"this one before any test case was scored. All ran on AMD {cpus} nodes; hours are allocated cores x elapsed "
+        "time from Slurm accounting. Earlier single fold development runs on a laptop GPU are not included either."
+    )
+
+
+def training_stages(m: Model, sweep: SweepConfig, compute: dict[str, StageCompute], training: Json) -> list[Json]:
+    f, s = m.flow_cfg, m.shape_cfg
+    w = s.weights
+    n_cases = len(m.train_cases)
+    flow = training["stages"][FLOW_STAGE]
+
+    def adamw(lr: float, decay: float) -> list[Json]:
+        return [{"name": "AdamW", "learning_rate": lr, "schedule": f"One cycle; the rate given is its maximum. "
+                                                                   f"Weight decay {decay:g}."}]
+
+    return [
+        {
+            "id": "shape-autoencoder", "status": "performed_by_submitter", "component_ids": [ENCODER, HEADS],
+            "description": f"Multitask training of the shape autoencoder on all {n_cases} official training cases.",
+            "procedure": {
+                "kind": "gradient_based",
+                "loss": {
+                    "description": "Mean squared error on the outline, NACA parameters, panel method lift curve and "
+                                   "CFD lift and drag; cross entropy on the NACA series.",
+                    "weighting": ", ".join(f"{k} {v:g}" for k, v in w.items()),
+                },
+                "optimizers": adamw(s.lr, s.weight_decay),
+                "batch": {"value": s.batch, "unit": "cases", "gradient_accumulation_steps": 1},
+                "duration": {"epochs": s.epochs, "optimizer_steps": s.epochs * math.ceil(n_cases / s.batch)},
+            },
+            "run_count": 1, "stochastic": True, "random_seeds": [s.seed],
+            "compute": final_compute(training, ENCODER_STAGE, "Includes reading its data."),
+        },
+        {
+            "id": "flow-network", "status": "performed_by_submitter", "component_ids": [FLOW, GP],
+            "description": f"The flow network trained once on all {n_cases} official training cases, with the setting "
+                           "chosen by cross validation. The drag Gaussian process is then fitted on the same cases "
+                           "by maximum marginal likelihood (L-BFGS), on the CPU.",
+            "procedure": {
+                "kind": "gradient_based",
+                "loss": {
+                    "description": "Mean squared error on normalised corrections to velocity and Cp and on turbulent "
+                                   "viscosity.",
+                    "weighting": f"Wall and near wall points x{f.wall_weight:g}; channels u, v, Cp, viscosity: "
+                                 f"{', '.join(f'{v:g}' for v in f.channel_weights)}. Velocity is not learned on the "
+                                 "wall.",
+                },
+                "optimizers": adamw(f.lr, f.weight_decay),
+                "batch": {"value": f.cases_per_step, "unit": f"cases, {f.points_per_case} points each",
+                          "gradient_accumulation_steps": 1},
+                "duration": {"epochs": f.epochs, "optimizer_steps": f.epochs * math.ceil(n_cases / f.cases_per_step)},
+            },
+            "run_count": 1, "stochastic": True, "random_seeds": [f.seed],
+            "compute": final_compute(
+                training, FLOW_STAGE,
+                f"The network's training loop took {flow['network_seconds'] / 3600:.2f} h of it; the rest is reading "
+                "the data and the drag GP fit, with the GPU idle. "
+                + ("The run was interrupted and resumed from its last checkpoint; work after that checkpoint is not "
+                   "counted. " if flow["resumed"] else "")
+                + separate_compute_note(sweep, compute)),
+        },
+    ]
+
+
+def inference_compute(timing: Json) -> Json:
+    hw = timing["hardware"]
+    runs = [{"wall_time_seconds": r["wall_time_seconds"], "aggregate_device_time_seconds": r["wall_time_seconds"]}
+            for r in timing["runs"]]
+    return {
+        "status": "measured",
+        "timing_protocol": timing["timing_protocol"],
+        "hardware": f"Laptop: 1 x NVIDIA {gpu_model(hw)}, {hw['cpu_model']}; {hw['platform']}.",
+        "accelerator": {"type": "gpu", "vendor": "NVIDIA", "model": gpu_model(hw)},
+        "hardware_identity_basis": "machine_recorded",
+        "devices_per_job": 1, "max_concurrent_device_count": 1, "max_concurrent_jobs": 1,
+        "case_count": timing["case_count"],
+        "campaign_wall_time_seconds": timing["campaign_wall_time_seconds"],
+        "aggregate_device_time_seconds": timing["campaign_wall_time_seconds"],
+        "campaign_runs": runs,
+        "setup_wall_time_seconds": timing["setup_wall_time_seconds"],
+        "peak_device_memory_bytes": None,
+        "includes_preprocessing": True, "includes_mapping": True,
+        "execution": {
+            "precision": "fp32", "batch_size": timing["points_per_forward_pass"], "batch_unit": "mesh points of one case per pass",
+            "warmup_cases": timing["warmup_cases"],
+            "software": f"Python {hw['python']}, PyTorch {hw['torch']}, NumPy {hw['numpy']}",
+            "notes": "The networks run in fp32 on the GPU, and the panel method's velocities at the mesh points in "
+                     "fp64 on the GPU. The panel solve, nearest wall search and drag projection run on the CPU. "
+                     "Nothing is cached between cases.",
+        },
+        "measurement_notes": "Wall time is the sum of the timers of each case, cases run one after another. Timed region: "
+                             + timing["timed_region"] + " Device time counts the one GPU for the whole timed region, "
+                             "although it is idle during the CPU parts.",
+    }
+
+
+def methodology(m: Model, sweep: SweepConfig, compute: dict[str, StageCompute], training: Json, timing: Json) -> Json:
+    f = m.flow_cfg
+    roles: dict[str, tuple[list[str], str]] = {
+        "flow_model": ([FLOW], "Flow network weights and normalisation statistics."),
+        "shape_encoder": ([ENCODER, HEADS], "Shape autoencoder; only its encoder is run."),
+        "drag_gp": ([GP], "Drag Gaussian process: hyperparameters and stored training inputs."),
+    }
+    return {
+        "format": "fluidsbench-method-v1",
+        "record_kind": "submitter_reported",
+        "record_note": RECORD_NOTE,
+        "architecture": architecture(m),
+        "data_handling": {
+            "normalization": "Inputs, targets and each case's condition are standardised with means and standard "
+                             "deviations of the official training cases only. Velocity is divided by the free stream "
+                             "speed and pressure by the free stream dynamic pressure.",
+            "preprocessing": f"For each case: panel method with {f.prior_panels} panels per side, law of the wall "
+                             "boundary layer, and the nearest wall point of every mesh point. These use only the "
+                             "geometry, angle of attack and Reynolds number.",
+            "sampling": f"Training keeps {f.pool_points} points per case, always including every wall and near wall "
+                        f"point, and draws {f.points_per_case} of them per case at each step, {f.wall_fraction:.0%} "
+                        "from the wall and near wall points. Prediction uses every native mesh point.",
+        },
+        "training": {"stages": training_stages(m, sweep, compute, training)},
+        "checkpoints": [
+            {"id": cid.replace("_", "-"), "component_ids": components, "sha256": m.checkpoints[cid]["sha256"],
+             "digest_scope": "raw_loaded_file", "bytes_description": "Raw bytes of the file loaded for prediction.",
+             "role": role,
+             "selection_rule": "Maximum marginal likelihood fit on the official training cases." if cid == "drag_gp"
+                               else "Last epoch of the fixed training budget; settings chosen by 5 fold "
+                                    "cross validation on the official training cases."}
+            for cid, (components, role) in roles.items()
+        ],
+        "inference_compute": inference_compute(timing),
+    }
+
+
+# ---------------------------------------------------------- discretization
+
+
+def per_case(values: list[int]) -> Json:
+    return {"kind": "per_case", "minimum": min(values), "median": statistics.median(values), "maximum": max(values)}
+
+
+def fixed(value: int) -> Json:
+    return {"kind": "fixed", "value": value}
+
+
+def representation(kind: str, counts: dict[str, Json], connectivity: str, sampling: Json | None = None,
+                   notes: str | None = None, record_id: str | None = None) -> Json:
+    out: Json = {
+        "used": True, "representation": kind,
+        "entity_counts": [{"entity": e, "count": c} for e, c in counts.items()],
+        "native_comparison": {"status": "not_applicable"}, "sampling": sampling or {"kind": "none"},
+        "domain": {"kind": "full_dataset_domain"}, "connectivity": connectivity,
+    }
+    if notes:
+        out["notes"] = notes
+    if record_id:
+        out["case_record_id"] = record_id
+    return out
+
+
+def test_case_counts(predictions: Path, names: list[str]) -> dict[str, tuple[int, int]]:
+    """(domain points, airfoil points) of each test case, from its prediction file."""
+    counts: dict[str, tuple[int, int]] = {}
+    for name in names:
+        with np.load(predictions / f"{name}.npz") as f:
+            counts[name] = (len(f["internal_points"]), len(f["airfoil_points"]))
+    return counts
+
+
+def spatial_discretization(
+    m: Model, counts: dict[str, tuple[int, int]], train_curve_points: list[int], points_per_pass: int,
+) -> Json:
+    f = m.flow_cfg
+    outline = {OUTLINE_ENTITY: fixed(2 * m.shape_cfg.n_per_side)}
+    domain = {DOMAIN_ENTITY: per_case([n for n, _ in counts.values()])}
+    curve = {CURVE_ENTITY: per_case([n for _, n in counts.values()])}
+    drawn: Json = {"kind": "resampled_each_epoch", "seed": f.seed,
+                   "method": f"uniform within two groups, {f.wall_fraction:.0%} from wall and near wall points"}
+    pool_note = (f"Points drawn per case at each step, from a fixed random pool of {f.pool_points} per case that "
+                 "holds every wall and near wall point.")
+
+    def mapping(support: str, method: Json) -> Json:
+        return {"support_id": support, "source_output_id": OUTPUT_ID, "method": method,
+                "implementation": "scripts/derive_airfrans_predicted_fields.py",
+                "extrapolation_policy": "forbidden", "unmapped_fraction": 0.0, "extrapolated_fraction": 0.0,
+                "final_coverage_fraction": 1.0}
+
+    def rule(rule_id: str) -> Json:
+        return {"kind": "reference_rule", "rule_id": rule_id, "rule_version": "1"}
+
+    return {
+        "training": {
+            "surface_input": representation("airfoil outline points", outline, "participant_generated",
+                                            notes="Cosine spaced, generated from the NACA parameters."),
+            "surface_supervision": representation(
+                "native airfoil points", {CURVE_ENTITY: per_case(train_curve_points)}, "none",
+                notes="Pressure at the wall points. All are in the training pool; each step draws some of them."),
+            "volume_input": representation("native mesh points", {DOMAIN_ENTITY: fixed(f.points_per_case)}, "none",
+                                           drawn, pool_note),
+            "volume_supervision": representation("native mesh points", {DOMAIN_ENTITY: fixed(f.points_per_case)},
+                                                 "none", drawn, pool_note),
+        },
+        "inference": {
+            "geometry_dependency": "native_cfd_mesh",
+            "surface_input": representation(
+                "generated outline and native airfoil points", {**outline, **curve}, "native",
+                notes="The outline feeds the shape encoder; the native points give wall normals and the drag "
+                      "projection's weights.", record_id=CURVE_INPUT_ID),
+            "volume_input": representation("native mesh points", domain, "none", record_id=DOMAIN_INPUT_ID,
+                                           notes="Positions and wall distance only; no flow field is read."),
+            "direct_outputs": [{
+                "id": OUTPUT_ID, "domain": "volume",
+                "representation": representation("native mesh points", domain, "none",
+                                                 notes="The last pass of each case has fewer points."),
+                "queries_per_forward_pass": fixed(points_per_pass),
+            }],
+            "mappings": [mapping(DOMAIN_SUPPORT, {"kind": "identity"}),
+                         mapping(CURVE_SUPPORT, rule("airfrans-surface-subset-reorganize-v1")),
+                         mapping(FORCE_SUPPORT, rule("airfrans-force-integration-v1"))],
+        },
+    }
+
+
+def case_record(submission_id: str, split: str, name: str, n_domain: int, n_curve: int, n_outline: int) -> Json:
+    def entity(name_: str, count: int) -> Json:
+        return {"entity": name_, "count": count}
+
+    def mapping(support: str, count: int) -> Json:
+        return {"support_id": support, "source_output_id": OUTPUT_ID, "support_count": count, "scored_count": count,
+                "unmapped_count": 0, "extrapolated_count": 0, "final_coverage_fraction": 1.0}
+
+    return {
+        "$schema": "https://fluidsbench.org/schemas/v3/discretization-case.schema.json", "schema_version": "1.0",
+        "submission_id": submission_id, "dataset_id": "airfrans", "split_id": split, "case_id": name,
+        "inference": {
+            "inputs": [
+                {"id": CURVE_INPUT_ID, "entity_counts": [entity(OUTLINE_ENTITY, n_outline),
+                                                         entity(CURVE_ENTITY, n_curve)]},
+                {"id": DOMAIN_INPUT_ID, "entity_counts": [entity(DOMAIN_ENTITY, n_domain)]},
+            ],
+            "direct_outputs": [{"id": OUTPUT_ID, "entity_counts": [entity(DOMAIN_ENTITY, n_domain)]}],
+            "mappings": [mapping(DOMAIN_SUPPORT, n_domain), mapping(CURVE_SUPPORT, n_curve),
+                         mapping(FORCE_SUPPORT, 1)],
+        },
+    }
+
+
+# --------------------------------------------------------------------- run
+
+
+def run_submission(
+    entry_dir: Path = ENTRY_DIR, sweep_config: Path = SWEEP_CONFIG, sacct_file: Path = SACCT_FILE,
+    submission_id: str = SUBMISSION_ID, submitter: str | None = SUBMITTER_NAME, institution: str | None = INSTITUTION,
+    result_license: str | None = RESULT_LICENSE, cache_dir: Path = paths.CACHE_DIR, log: splits.Log = print,
+) -> Json:
+    """Write the three entry files and return the package config."""
+    undecided = [label for label, value in (("SUBMITTER_NAME", submitter), ("INSTITUTION", institution),
+                                            ("RESULT_LICENSE", result_license)) if not value]
+    if undecided:
+        raise ValueError(f"fill in the settings first: {', '.join(undecided)}")
+
+    def load(name: str) -> Json:
+        return json.loads((entry_dir / name).read_text(encoding="utf-8"))
+
+    timing = load("inference_timing.json")
+    m = load_model(load("checkpoints.json"))
+    model_dir = Path(m.checkpoints["flow_model"]["path"]).parent
+    training: Json = json.loads((model_dir / TIMING_FILE).read_text(encoding="utf-8"))
+    split = m.flow_cfg.split
+    sweep = load_sweep(sweep_config)
+    jobs = read_jobs(sacct_file)
+    compute = {name: stage_compute(jobs, name) for name in ("fp_prepare", "fp_flow", "fp_refit")}
+
+    names = splits.evaluation_cases(split)
+    counts = test_case_counts(entry_dir / "predictions", names)
+    train_curve_points = [len(wall_forces.load_weights(cache_dir, n)) for n in m.train_cases]
+    config: Json = {
+        "split_id": split, "submission_id": submission_id,
+        "result_revision": {"series_id": submission_id.rsplit("-v", 1)[0], "version": 1, "supersedes": None,
+                            "change_summary": "First submission."},
+        "participant": {
+            "model": MODEL_NAME, "model_type": "Physics prior neural field",
+            "model_types": ["Physics prior neural field", "Autoencoder", "Gaussian process"],
+            "training_regime": "from_scratch", "target_data_used": "official_train",
+            "external_pretraining": False, "pretraining_data": [],
+            "methodology": methodology(m, sweep, compute, training, timing),
+            "submitter_name": submitter, "institution": institution, "paper_url": PAPER_URL,
+        },
+        "reproducibility": {"contract_version": "open-reproducibility-3.0", "access": "public",
+                            "public_test_data_use": "evaluation_only", "result_data_license_spdx": result_license},
+        "spatial_discretization": spatial_discretization(m, counts, train_curve_points,
+                                                         timing["points_per_forward_pass"]),
+    }
+    cases = [case_record(submission_id, split, n, *counts[n], 2 * m.shape_cfg.n_per_side) for n in names]
+
+    entry = {"schema": "fluidsbench-airfrans-entry-v1", "submission_id": submission_id, "split_id": split,
+             "force_prediction_source": "field_integrated"}
+    for name, text in (
+        ("entry.json", json.dumps(entry, indent=2) + "\n"),
+        ("package-config.json", json.dumps(config, indent=2) + "\n"),
+        ("discretization-cases.jsonl", "".join(json.dumps(row) + "\n" for row in cases)),
+    ):
+        (entry_dir / name).write_text(text, encoding="utf-8", newline="\n")
+    log(f"entry files for {len(cases)} cases written to {entry_dir}")
+    for name, stage in training["stages"].items():
+        log(f"  {name}: {stage['wall_seconds'] / 3600:.2f} h on {training['hardware']['gpu']}")
+    for name, c in compute.items():
+        log(f"  in the notes, {name}: {c.jobs} jobs, {c.core_hours:,.0f} core hours, states {c.states}")
+    return config
+
+
+if __name__ == "__main__":
+    run_submission()

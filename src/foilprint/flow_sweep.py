@@ -36,13 +36,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import paths, splits
 from .cfd_loads import cfd_loads
 from .flow_data import build_training_cache, build_wall_fields_cache
 from .wall_forces import build_wall_force_cache
-from .train_flow import FlowTrainConfig, shape_fold_encoder, train_flow
+from .train_flow import CHECKPOINT_FILE, FlowTrainConfig, shape_fold_encoder, train_flow
 from .train_shape import ShapeTrainConfig, run_shape_training
 
 # The refit's copy of its shape encoder, next to its model.pt (``refit``; read by ``predict_test``).
@@ -65,6 +66,7 @@ class SweepConfig(BaseModel):
     k: int = 5
     folds: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4])
     base: dict[str, Any] = Field(default_factory=dict)  # FlowTrainConfig settings shared by all candidates
+    shape_candidates: list[dict[str, Any]] = Field(default_factory=lambda: [{}])  # ShapeTrainConfig overrides
     candidates: list[Candidate]
 
     @model_validator(mode="after")
@@ -78,6 +80,8 @@ class SweepConfig(BaseModel):
             raise ValueError(f"folds must be in 0..{self.k - 1}")
         for c in self.candidates:
             self.flow_config(c)  # fails here, at load time, on any unknown or invalid setting
+        for overrides in self.shape_candidates:
+            ShapeTrainConfig(**{"split": self.split, **overrides})
         return self
 
     def flow_config(self, candidate: Candidate) -> FlowTrainConfig:
@@ -122,11 +126,17 @@ def prepare(sweep: SweepConfig, log: splits.Log = print) -> None:
     if any(sweep.flow_config(c).drag_projection for c in sweep.candidates):
         build_wall_force_cache(paths.DATASET_ROOT, cases, paths.CACHE_DIR, workers=_workers(), log=log)
     cfd_loads(paths.DATASET_ROOT, cases, sweep.split, paths.CACHE_DIR / f"cfd_loads_{sweep.split}.json", log)
+    torch.set_num_threads(_workers())  # the cache workers ran one thread each (prepare.slurm)
+    train_shape_run(sweep, log)
+
+
+def train_shape_run(sweep: SweepConfig, log: splits.Log = print) -> None:
+    """The k-fold shape encoders the flow folds need, and their refit, unless they exist."""
     if (sweep.shape_dir / "final" / "model.pt").exists():
         log(f"shape run {sweep.shape_dir} already exists")
         return
     log(f"training the shape encoder ({sweep.k}-fold + refit) -> {sweep.shape_dir}")
-    run_shape_training(ShapeTrainConfig(split=sweep.split), [{}], k=sweep.k, run_name=sweep.shape_run, log=log)
+    run_shape_training(ShapeTrainConfig(split=sweep.split), sweep.shape_candidates, k=sweep.k, run_name=sweep.shape_run, log=log)
 
 
 def run_task(sweep: SweepConfig, task_id: int, log: splits.Log = print) -> dict[str, float] | None:
@@ -155,7 +165,8 @@ SCORE_KEYS: tuple[str, ...] = (
     "bench_flow_domain_pressure_rel_l2", "bench_cd_r2", "bench_cl_r2", "bench_velocity_profile_r2",
     "bench_proj_overall_score", "bench_proj_surface_pressure_rel_l2", "bench_proj_cd_r2", "val_gp_cdp_r2",
 )
-# Candidates are ranked by the score of what would be submitted: with the drag projection when it ran.
+# A candidate is ranked by the better of its mean scores with and without the drag projection: ``predict_test``
+# applies the projection only when it raised the mean, so that is the score of what would be submitted.
 RANK_KEYS: tuple[str, ...] = ("bench_proj_overall_score", "bench_overall_score")
 
 
@@ -173,7 +184,7 @@ def collect(sweep: SweepConfig, log: splits.Log = print) -> dict[str, Any]:
         table.append(row)
 
     def rank(r: dict[str, Any]) -> float:
-        return float(next(r[k]["mean"] for k in RANK_KEYS if k in r))
+        return max(float(r[k]["mean"]) for k in RANK_KEYS if k in r)
 
     complete = [r for r in table if r["folds_done"] == len(sweep.folds) and "bench_overall_score" in r]
     chosen = max(complete, key=rank)["name"] if complete else None
@@ -251,7 +262,9 @@ def pack(sweep: SweepConfig, log: splits.Log = print) -> tuple[Path, Path]:
     dest.mkdir(exist_ok=True)
     small = dest / f"{sweep.run_name}-results.tar.gz"
     models = dest / f"{sweep.run_name}-models.tar.gz"
-    files = sorted(p for p in sweep.out_dir.rglob("*") if p.is_file())
+    # A running task's checkpoint is training state, not a result.
+    files = sorted(p for p in sweep.out_dir.rglob("*")
+                   if p.is_file() and p.name != CHECKPOINT_FILE and p.suffix != ".tmp")
     with tarfile.open(small, "w:gz") as tar:
         for p in files:
             if p.suffix != ".pt":

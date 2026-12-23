@@ -17,9 +17,10 @@
 # 16 is the best use of a node (batch nodes have 192 cores and 770 GB, so twelve tasks fit; 32 is only ~1.1x faster).
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=48G
-# Longest candidate measured 6.8 h at 16 threads (training and scoring; data loading and the five validation
-# passes come on top). The limit adds ~50% for those, timing noise and nodes shared by up to twelve tasks.
-#SBATCH --time=10:00:00
+# Sweep full-sweep2 (20 Dec 2026), ten tasks per node: finished tasks took 7.4-9.9 h; the slowest paced ~110 s/epoch
+# over its first 125 epochs and ~62 s/epoch after, about 13 h in all. Training checkpoints every 25 epochs, so a
+# task that still hits the limit resumes where it stopped when the sweep is resubmitted.
+#SBATCH --time=16:00:00
 #SBATCH --output=slurm-%A_%a-flow.out
 
 set -euo pipefail

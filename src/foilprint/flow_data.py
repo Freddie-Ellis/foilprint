@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
+from scipy.spatial import cKDTree
 
 from . import geometry, panel, splits
 from .naming import NU, parse_case_name
@@ -99,17 +101,27 @@ class CaseArrays:
         return self.prior[:, :2] * self.bl_frac[:, None]
 
 
-def prior_fields(
-    name: str, position: np.ndarray, sdf: np.ndarray, normals: np.ndarray, panels: int = PRIOR_PANELS_PER_SIDE
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Panel prior (N, 3) u/U, v/U, Cp and the law-of-the-wall y+ and BL fraction (N,), from geometry and the name."""
+def panel_solution(name: str, panels: int = PRIOR_PANELS_PER_SIDE) -> panel.PanelSolution:
+    """The panel method's solution for a case's airfoil and angle of attack, with unit freestream speed."""
     case = parse_case_name(name)
-    sol = panel.solve(geometry.naca_surface(case.naca, panels), case.aoa_rad, 1.0)
+    return panel.solve(geometry.naca_surface(case.naca, panels), case.aoa_rad, 1.0)
+
+
+def prior_fields(
+    name: str, position: np.ndarray, sdf: np.ndarray, normals: np.ndarray, panels: int = PRIOR_PANELS_PER_SIDE,
+    sol: panel.PanelSolution | None = None, device: torch.device | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Panel prior (N, 3) u/U, v/U, Cp and the law-of-the-wall y+ and BL fraction (N,), from geometry and the name.
+
+    ``sol`` reuses a ``panel_solution`` already computed; ``device`` evaluates its velocity there with PyTorch
+    instead of NumPy.
+    """
+    sol = sol or panel_solution(name, panels)
     position = np.asarray(position, dtype=np.float64)
     probe = position + SURFACE_OFFSET * np.asarray(normals, dtype=np.float64)  # wall points: just outside the wall
-    velocity = sol.velocity(probe)
+    velocity = sol.velocity(probe) if device is None else sol.velocity_on(device, probe)
     prior = np.column_stack([velocity, 1.0 - (velocity**2).sum(axis=1)])
-    yplus, bl_frac, _ = wall_law_fields(position, np.asarray(sdf, dtype=np.float64), sol, case.reynolds)
+    yplus, bl_frac, _ = wall_law_fields(position, np.asarray(sdf, dtype=np.float64), sol, parse_case_name(name).reynolds)
     return prior, yplus, bl_frac
 
 
@@ -130,9 +142,12 @@ def read_case(
 
 
 def case_from_meshes(
-    name: str, mesh: Any, airfoil: Any, with_targets: bool, panels: int = PRIOR_PANELS_PER_SIDE
+    name: str, mesh: Any, airfoil: Any, with_targets: bool, panels: int = PRIOR_PANELS_PER_SIDE,
+    sol: panel.PanelSolution | None = None, device: torch.device | None = None,
 ) -> CaseArrays:
     """Network inputs and panel prior of one case from its meshes (``read_meshes``).
+
+    ``sol`` and ``device`` are passed on to ``prior_fields``.
 
     With ``with_targets=False`` no CFD field is read: only the mesh points, the
     wall distance (``implicit_distance``) and the airfoil normals, and the wall
@@ -152,7 +167,7 @@ def case_from_meshes(
         np.asarray(airfoil.point_data["Normals"][:, :2], dtype=np.float64),
     )
 
-    prior, yplus, bl_frac = prior_fields(name, position, sdf, normals, panels)
+    prior, yplus, bl_frac = prior_fields(name, position, sdf, normals, panels, sol, device)
     near_wall = first_layer(np.asarray(mesh.cell_connectivity), np.asarray(mesh.offset), surface)
 
     target = None
@@ -196,21 +211,20 @@ def first_layer(connectivity: np.ndarray, offsets: np.ndarray, surface: np.ndarr
 def nearest_panel(points: np.ndarray, sol: panel.PanelSolution, chunk: int = 16384) -> tuple[np.ndarray, np.ndarray]:
     """Panel nearest each point and the position of the nearest point along it, (N,) int and (N,) in [0, 1].
 
-    Finds the nearest control point by a matrix product, then the nearest of it and its two neighbours on
+    Finds the nearest control point with a k-d tree, then the nearest of it and its two neighbours on
     either side by distance to the segment. Where two panels are equally near (beyond a shared node), either
     may be returned; ``nearest_wall_fields`` interpolates node values, so both give the same fields.
     """
     start = sol.nodes[:-1]
     seg = sol.nodes[1:] - start
     seg_len2 = (seg**2).sum(axis=1)
-    cp = sol.control_points
-    cp2 = (cp**2).sum(axis=1)
+    tree = cKDTree(sol.control_points)
     offsets = np.arange(-2, 3)
     index = np.empty(len(points), dtype=np.int64)
     frac = np.empty(len(points))
     for i in range(0, len(points), chunk):
         p = np.asarray(points[i:i + chunk], dtype=np.float64)
-        coarse = (cp2[None, :] - 2.0 * p @ cp.T).argmin(axis=1)  # |p|^2 is the same for every panel
+        coarse = tree.query(p)[1]
         cand = (coarse[:, None] + offsets[None, :]) % len(seg)
         rel = p[:, None, :] - start[cand]
         t = np.clip((rel * seg[cand]).sum(axis=2) / seg_len2[cand], 0.0, 1.0)
@@ -271,11 +285,11 @@ def nearest_wall_fields(points: np.ndarray, sol: panel.PanelSolution) -> np.ndar
     return out.astype(np.float32)
 
 
-def case_wall_fields(name: str, position: np.ndarray, panels: int = PRIOR_PANELS_PER_SIDE) -> np.ndarray:
+def case_wall_fields(
+    name: str, position: np.ndarray, panels: int = PRIOR_PANELS_PER_SIDE, sol: panel.PanelSolution | None = None
+) -> np.ndarray:
     """Nearest-wall fields of one case's mesh points, from geometry and angle of attack only."""
-    case = parse_case_name(name)
-    sol = panel.solve(geometry.naca_surface(case.naca, panels), case.aoa_rad, 1.0)
-    return nearest_wall_fields(position, sol)
+    return nearest_wall_fields(position, sol or panel_solution(name, panels))
 
 
 # ---------------------------------------------------------------- cache

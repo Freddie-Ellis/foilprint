@@ -28,6 +28,7 @@ measured yet, so differences under about 0.5 points may not be real. For the met
 | 17 | **Nearest-wall-point inputs** (default budget) | `full-fold0-nearestwall` | **95.3** (raw 95.0) | **yes** |
 | 18 | Per-case pressure weights in the loss (power 1) | `full-fold0-cpweight1` | 94.9 (raw 94.1) | no |
 | 19 | **Prior with 300 panels per side** instead of 150 | `full-fold0-panels300` | **95.9** (raw 95.9) | **yes** |
+| 20 | **50k steps with everything above, all 5 folds** (4 candidates, Iridis) | `full-sweep2` | 97.4 (raw 97.8); **5-fold mean 95.5** | **yes** (`wall-share-0.1`) |
 
 ## 0. Shape autoencoder: choosing its training (5-fold CV, run `full-20261211-183501`)
 
@@ -276,7 +277,25 @@ and matches Michigan's recorded budget. It took 13,484 s to train (3.75 h) and 1
 - Pressure is still 4–5× worse than the leaderboard entries (2.05% against 0.36–0.39% surface pressure), so the
   budget does not explain the whole gap. TODO: settle how much of what remains is architecture (the changes
   under "Ideas not yet tried") and how much is more training, with ablations at this budget on the HPC.
-- One seed, fold 0 only. TODO: all 5 folds at this budget, to know the spread.
+- One seed, fold 0 only. All 5 folds were run later, with a better model (section 20).
+
+**The drag GP did the work of most of the extra training, for minutes instead of hours.** The same two runs, read
+the other way:
+
+| | Training | Extra cost over the short run | Score | Cd R² | Surface pressure |
+|---|---|---|---|---|---|
+| Short run, raw | 100 epochs, 26 min | – | 87.7 | 0.751 | 3.56% |
+| **Short run + drag GP and projection** | 100 epochs, 26 min | **2–3 min** (GP fit, laptop CPU) | **91.0** | **0.980** | 3.63% |
+| Long run, raw | 625 epochs, 3.75 h | 3.3 h (laptop GPU) | 91.5 | 0.747 | 1.97% |
+| Long run + drag GP and projection | 625 epochs, 3.75 h | 3.3 h + 2–3 min | 94.9 | 0.981 | 2.05% |
+
+- The GP recovered 3.4 of the 3.8 points that 6× the epochs did, at roughly 1/70 of the extra time. The fit was timed
+  afterwards on two sweep folds of 640 airfoils: 111 s and 195 s.
+- **The two are not interchangeable.** The GP fixes one integrated number (Cd, 15% of the score) and leaves the fields
+  as they were; the training improved the fields and left Cd alone. That is why the gains add up.
+- It is worth most when the network's own drag is poor. Better inputs shrank the gain from 3.4 points to nothing on
+  this fold (sections 14–19), and longer training alone did not. Section 20 has all five folds.
+- Fold 0, one seed.
 
 ## 14. Bug fix: wall normals pointed into the airfoil (91.0 → 93.1 at the default budget: kept)
 
@@ -487,6 +506,85 @@ caches took about 2.5 hours for 800 cases, mostly the nearest-wall search.
   Cp to the GP's drag now costs about as much surface accuracy (1.10% → 1.19%) as it gains in Cd.
   TODO: the 50/50 blend of network and GP drag, or turning the projection off.
 - TODO: 600 per side (the prior check measured 600 against itself only; compare against a finer reference first).
+
+## 20. All five folds at the 50k-step budget (sweep `full-sweep2`, Iridis: `wall-share-0.1` kept)
+
+Four candidates with the section 19 model, 625 epochs each, 5 folds. FluidsBench score with the drag projection:
+
+| Candidate | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 | Mean | Mean, raw |
+|---|---|---|---|---|---|---|---|
+| `base` (20% wall share) | 97.06 | 97.49 | 97.76 | 97.63 | 86.99 | 95.38 | 95.45 |
+| **`wall-share-0.1`** | 97.36 | 97.54 | 97.81 | 97.78 | 87.15 | **95.53** | **95.49** |
+| `wall-share-0.15` | 97.24 | 97.43 | 97.78 | 97.66 | 87.08 | 95.44 | 95.42 |
+| `panels-600` | 97.08 | 97.60 | 97.84 | 97.69 | 87.10 | 95.46 | 94.99 |
+
+**Learned:**
+- **The long budget now pays:** fold 0 went from 95.9 to 97.1 with the same settings (`base`).
+- **The candidates are tied.** They span 0.15 points, less than the noise between seeds is likely to be.
+  `wall-share-0.1` leads with and without the projection, so it was kept.
+- **600 panels per side did not help** overall. It gave the best surface pressure (0.92% raw against 0.96–0.98%) but
+  the worst raw drag.
+- **Fold 4's low score comes from two of its 160 airfoils.** Without them it would score 98.4 (`wall-share-0.1`).
+
+| | `50.077_-4.416_2.834_4.029_1.0_5.156` | `37.191_-4.384_1.742_3.249_0.0_5.697` |
+|---|---|---|
+| Thickness, angle | 5.2%, −4.4° | 5.7%, −4.4° |
+| Cd, CFD / predicted (raw) | 0.046 / 0.011 | 0.035 / 0.010 |
+| Field pressure error (fold median 0.5%) | 422% | 231% |
+
+  In the CFD the flow separates at the leading edge and stays separated along much of the lower surface, which looks
+  like thin-airfoil stall; the model predicts attached flow. The 18 other training airfoils under 8% thick and below
+  −3° all have normal drag (0.007–0.009), some at steeper angles. Both separated cases were held out together, so the
+  model had no example. TODO: whether these two solutions are converged; the simulations' residuals would settle it.
+  Both stay in the refit's training set.
+
+**The drag projection is now insurance.** Over the 20 runs it lowered the score in 13, by up to 0.45, because it moves
+the wall pressure (about 0.1 points of surface error). It helped all four candidates on fold 1, by 0.2 to 2.6, where
+the raw Cd R² was as low as 0.81 and the projection restored 0.99. It cannot fix the stalled cases: the GP misses them
+too. It stays on, because the refit has no validation fold that would show a poor raw drag.
+
+**Cost:** 6.2 to 9.7 h of training per run on 16 cores, with about ten tasks sharing each node. 12 of the 20 hit the first 10 h limit
+and had no checkpoint to resume from; training now saves one every 25 epochs.
+
+## 21. Final training on a GPU
+
+The submitted model was retrained on all 800 cases on one Kaggle Tesla T4, so that its training cost compares with other
+entries: 33 s for the shape encoder and 1.89 h for the flow network. The same training took 7.9 h on 16 Iridis cores,
+and both ended at a training loss of 0.00083. The CPU version was not scored on any test case.
+
+The first attempt ran out of Kaggle's 30 GB of memory while building the 9.4 GB training pool, because loading held
+several copies at once. Writing cases straight into the final arrays and normalising in place cut the peak from 2.6 to
+1.8 times the pool's size (measured on 100 cases), with bit-identical data.
+
+## 22. Faster prediction
+
+The first timed run over the 200 test cases took 9.41 s per case on the laptop (NVIDIA T500). In a profile of one case,
+the panel method's velocity at the mesh points, in NumPy, was 75% of it, and a lift curve that only training needs
+about 10%. The velocities now run on the GPU in double precision, the lift curve is skipped, the panel system is solved
+once per case instead of twice, and the nearest-panel search uses a k-d tree. The same run now takes 1.90 s per case.
+Of the 200 predictions, 196 are bit-identical to the earlier ones and the other 4 differ by at most 5e-7.
+
+## 23. The official test score: 97.92
+
+The submitted model (section 21, drag projection on) was scored once by FluidsBench's evaluator on the 200 test cases,
+on 23 December 2026.
+
+| | Test | 5-fold mean, same setting |
+|---|---|---|
+| **Overall** | **97.92** | 95.53 |
+| Field / force / diagnostic score | 96.33 / 99.08 / 99.93 | |
+| Surface pressure error | 0.643% | 1.048% |
+| Cd R² | 0.985 | 0.917 |
+
+- It is close to folds 0 to 3 (97.4 to 97.8). The fold mean is lower because of fold 4's two separated airfoils
+  (section 20).
+- The fields cost the most: the field score is 96.3, against 99.1 for the forces.
+- Against the 35 `full` submission files in the repository on 10 December, it would be 13th, or 12th counting one
+  method's two versions once. Two single-model entries score higher: Stochos DIM-GP (98.93) and the FiLM auto-decoder
+  "World model" (98.49, 3.5 h on the same type of GPU).
+- Every entry above it reports more training time except Stochos DIM-GP (0.21 h, on a faster GPU).
+
+This score must not guide any further choices for this split: a new version is chosen on the validation folds.
 
 ## Ideas not yet tried
 

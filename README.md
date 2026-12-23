@@ -18,11 +18,14 @@ law of the wall), and a GP drag model fixes the integrated pressure drag.
 | CFD loads (Cl, Cd) per training case, cached | done |
 | Shape-AE training with 5-fold selection (`python -m foilprint.train_shape`) | done, tested, run on `full` |
 | Flow data cache (mesh, wall distance, normals, panel prior) | done, tested |
-| Flow model + training (`python -m foilprint.train_flow`) | done, tested; fold 0 trained |
-| FluidsBench score on validation cases (`python -m foilprint.score_flow`) | done, tested; fold 0: 87.7 raw |
-| Drag projection (GP drag model + minimum wall-Cp change) | done, tested, on by default; fold 0: **91.0** at the default budget, **94.9** at 50k steps (`full-fold0-long50k-nearwall`, with the wall-normal fix and near-wall points); **95.3** at the default budget with the nearest-wall inputs (`full-fold0-nearestwall`); **95.9** with those and a 300-panel prior (`full-fold0-panels300`), where the projection is about neutral |
-| HPC sweep jobs (`hpc/`, `configs/`, `python -m foilprint.flow_sweep`) | written, tested locally; not yet run on Iridis — see [docs/hpc.md](docs/hpc.md) |
-| Prediction export + FluidsBench evaluation | to do (run on Linux/HPC) |
+| Flow model + training (`python -m foilprint.train_flow`) | done, tested; 5 folds trained |
+| FluidsBench score on validation cases (`python -m foilprint.score_flow`) | done, tested; 5-fold mean **95.5** (`full-sweep2`, `wall-share-0.1`) |
+| Drag projection (GP drag model + minimum wall-Cp change) | done, tested, on by default. On an early model a 2–3 minute GP fit was worth nearly as much as 3.3 hours more training ([history](docs/history.md), section 13); now mostly a safeguard |
+| HPC sweep jobs (`hpc/`, `configs/`, `python -m foilprint.flow_sweep`) | done; sweep run on Iridis, refit on all 800 cases done (7.9 h) — see [docs/hpc.md](docs/hpc.md) |
+| Final training on one GPU (`python -m foilprint.final_training`) | done on a Kaggle T4: 1.90 h — see [docs/kaggle.md](docs/kaggle.md) |
+| `scarce` split: sweep and final model in one Kaggle session (`python -m foilprint.kaggle_sweep`) | ready, rehearsed on the laptop; run to do — see [docs/kaggle.md](docs/kaggle.md) |
+| Test predictions and submission files (`python -m foilprint.predict_test`, `python -m foilprint.submission`) | done: 200 cases, 1.9 s per case on the laptop (NVIDIA T500) |
+| Official FluidsBench evaluation (`wsl/score.sh`, once) | done 23 December 2026: **97.92** overall; package built, pull request to do |
 
 - [docs/methodology.md](docs/methodology.md): how the current model works, simply, start to finish.
 - [docs/history.md](docs/history.md): every iteration tried, its fold-0 score and what it taught us.

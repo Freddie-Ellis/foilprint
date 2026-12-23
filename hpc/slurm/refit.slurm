@@ -12,8 +12,9 @@
 # Same core count as flow_task.slurm.
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=48G
-# 6.8 h x 1.25 (all five folds' training data) = 8.5 h at 16 threads, plus margin.
-#SBATCH --time=13:00:00
+# The slowest fold task (~13 h, see flow_task.slurm) x 1.25 for all five folds' training data = ~16 h, plus margin.
+# It checkpoints too: if it hits the limit, submit it again and it resumes.
+#SBATCH --time=20:00:00
 #SBATCH --output=slurm-%j-refit.out
 
 set -euo pipefail

@@ -95,7 +95,7 @@ def rel_l2_percent(pred: np.ndarray, true: np.ndarray, weights: np.ndarray | Non
 # ------------------------------------------------------------------- truth
 
 
-def _truth_path(cache_dir: Path, name: str) -> Path:
+def truth_path(cache_dir: Path, name: str) -> Path:
     return cache_dir / f"bench_truth_v{TRUTH_CACHE_VERSION}" / f"{name}.json"
 
 
@@ -103,7 +103,7 @@ def case_truth(sim: Any, name: str, split: splits.SplitId, cache_dir: Path | Non
     """Reference curve pressure, wall shear, forces and profiles for one *training* case."""
     if name in splits.test_ids(split):
         raise splits.LeakageError(f"refusing to build benchmark truth for {split} test case {name}")
-    path = _truth_path(cache_dir, name) if cache_dir is not None else None
+    path = truth_path(cache_dir, name) if cache_dir is not None else None
     if path is not None and path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     from airfrans.reorganize import reorganize

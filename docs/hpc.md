@@ -14,7 +14,7 @@ All CPU jobs.
 | Step | What it does | Output |
 |---|---|---|
 | `prepare` | caches every training case's mesh + panel prior (150 per side from the meshes, then each panel count the sweep uses, derived without re-reading them), the nearest-wall fields for each count, the wall-force weights and CFD loads; trains the 5-fold shape encoders + refit if `shape_run` doesn't exist yet | `$FOILPRINT_DATA/cache/`, `runs/shape_ae/<shape_run>/` |
-| `task` | trains one candidate on one fold (with that fold's encoder) and scores its 160 validation airfoils with the FluidsBench formula | `runs/flow/<run_name>/<candidate>/fold<i>/` (`model.pt`, `log.csv`, `metrics.json`) |
+| `task` | trains one candidate on one fold (with that fold's encoder) and scores its 160 validation airfoils with the FluidsBench formula | `runs/flow/<run_name>/<candidate>/fold<i>/` (`model.pt`, `log.csv`, `metrics.json`, per-case scores in `val_cases.csv` and `val_cases_proj.csv`) |
 | `collect` + `pack` | mean ± std over folds per candidate; chooses the best overall score among candidates with every fold done; bundles everything for download. Runs even if some tasks failed | `runs/flow/<run_name>/selection.json`, `results.md`; `results/<run_name>-results.tar.gz` and `-models.tar.gz` |
 | `refit` (you submit it) | trains the chosen candidate on all 800 training airfoils, then re-packs | `runs/flow/<run_name>/final/<candidate>/` |
 
@@ -120,7 +120,7 @@ The collect job leaves two archives in `results/` on Iridis:
 
 | File | Contents | Size |
 |---|---|---|
-| `<run_name>-results.tar.gz` | `results.md` table, `selection.json`, every fold's `metrics.json`, `log.csv`, `config.json` | small (well under 1 MB) |
+| `<run_name>-results.tar.gz` | `results.md` table, `selection.json`, every fold's `metrics.json`, `log.csv`, `config.json`, `val_cases*.csv` | small (well under 1 MB) |
 | `<run_name>-models.tar.gz` | every trained `model.pt` | ~3 MB per model |
 
 On your PC, set `$RemoteRepo` (and `$RunName`) at the top of
@@ -143,6 +143,25 @@ sbatch hpc/slurm/refit.slurm configs/flow_sweep_full.toml
 It re-packs at the end, so run the download script again with `$WithModels = $true` to fetch the final
 model. The refit also copies its shape encoder next to the model (`shape_encoder.pt`), so the models archive
 holds everything `predict_test` needs, which `src/foilprint/predict_test.py` then runs on the PC.
+
+## Save the compute record
+
+The submission reports measured training compute. Once the refit has finished, save Slurm's record of every job, on
+Iridis:
+
+```bash
+cd ~/foilprint && sacct -X -S 2026-12-19 -P -o JobID,JobName,State,Elapsed,AllocCPUS,NodeList,Start,End > results/sacct.txt
+```
+
+Then copy it to `results/sacct.txt` on the PC, where `python -m foilprint.submission` reads it:
+
+```powershell
+scp iridis:foilprint/results/sacct.txt C:\dev\foilprint\results\
+```
+
+It adds up `fp_prepare`, `fp_flow` and `fp_refit`, including jobs that timed out, in core-hours. The submission states
+these in its notes; its training compute is the GPU run in [kaggle.md](kaggle.md). If a job ran on a node
+not listed in `submission.NODE_CPUS`, check the `CPU:` line in its log and add the node.
 
 ## Your own sweeps
 
@@ -174,7 +193,7 @@ settings = { width = 384, depth = 8, epochs = 500 }
 |---|---|
 | `No python/3.12 module found` | `module avail python`; edit the pattern in `hpc/setup.sh` |
 | `import vtk` fails with `libGL.so.1` / `libX11` missing | the node lacks graphics libraries VTK links to; try `module avail mesa` / `libglvnd`, or `pip install vtk-osmesa==9.6.2 --extra-index-url https://wheels.vtk.org` in `.venv-hpc` |
-| tasks hit the time limit | raise `--time`, or cut `epochs` / drop a candidate; finished tasks are kept and skipped on resubmit |
+| tasks hit the time limit | resubmit: finished tasks are skipped and unfinished ones resume from their last `checkpoint.pt` (saved every 25 epochs) |
 | out of memory | raise `--mem` (at the 50k budget the pool for 640 cases is ~7.5 GB, plus 160 full validation meshes; 48 GB leaves room) |
 | prepare hits the time limit | it resumes: resubmit it (or the sweep); finished caches are skipped |
 | `shape fold i validates on different airfoils` | the shape run was made with a different `k` or seed; use a new `shape_run` name |

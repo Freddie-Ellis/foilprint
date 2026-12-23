@@ -44,7 +44,7 @@ import numpy as np
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import drag_gp, paths, splits, wall_forces
+from . import drag_gp, geometry, paths, splits, wall_forces
 from .flow_data import (
     FEATURE_NAMES,
     NEAREST_WALL_FEATURES,
@@ -121,7 +121,7 @@ class FlowTrainConfig(BaseModel):
     near_wall: bool = True
     # Add ``NEAREST_WALL_FEATURES`` to the inputs: the normal, curvature, surface position and panel Cp and
     # tangential speed of the wall point nearest each mesh point (off-wall points otherwise see no normal).
-    # Fold 0, default budget: 93.6 -> 95.3 (history.md, section 17). TODO: confirm on all folds (sweep).
+    # Fold 0, default budget: 93.6 -> 95.3 (history.md, section 17). Not ablated on the other folds.
     nearest_wall_features: bool = True
     # Panels per side of the prior's panel method; each count has its own caches (the first run at a new count
     # derives them from the PRIOR_PANELS_PER_SIDE ones). Fold 0: 150 -> 300 took 95.3 -> 95.9 (history.md, section 19).
@@ -139,7 +139,7 @@ class FlowTrainConfig(BaseModel):
     grad_clip: float = 1.0  # max gradient norm; stops the loss spike seen at peak learning rate
     # Drag projection (``drag_gp`` + ``wall_forces.project_drag``): fit a GP for each case's pressure drag on the
     # training airfoils, save it beside the model, and also score predictions whose wall Cp is moved to match it.
-    # Fold 0: 87.7 -> 91.0 (Cd R^2 0.751 -> 0.981). TODO: confirm on all folds (sweep).
+    # Fold 0: 87.7 -> 91.0 (Cd R^2 0.751 -> 0.981). Now mostly a safeguard (history.md, section 20).
     drag_projection: bool = True
     # Inputs left out of the network, by name in FEATURE_NAMES (e.g. WALL_ONLY_FEATURES). Dropping the wall-only
     # inputs scored 81.3 vs 87.7 on fold 0 (one seed each), so none are dropped by default.
@@ -204,7 +204,11 @@ def encode_with(
     """``encode_shapes`` with an encoder already loaded by ``load_encoder``; ``cache_dir=None`` caches nothing."""
     cfg = ShapeTrainConfig(**state["config"])
     mean, std = (np.asarray(a, dtype=np.float32) for a in state["norm"]["shape"])
-    shape = (shape_arrays(names, cfg.n_per_side, cache_dir)["shape"] - mean) / std
+    if cache_dir is None:  # the outlines alone: the samples' other arrays are training targets
+        outlines = np.stack([geometry.encoder_input(parse_case_name(n).naca, cfg.n_per_side) for n in names])
+    else:
+        outlines = shape_arrays(names, cfg.n_per_side, cache_dir)["shape"]
+    shape = (outlines - mean) / std
     return model.encode(torch.as_tensor(shape, device=device)).cpu().numpy()
 
 
@@ -325,16 +329,25 @@ def build_pool(
     names: list[str], cases: Iterable[CaseArrays], n_points: int, wall_scale: float, prior: PriorKind, seed: int,
     columns: list[int], use_near_wall: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Raw (unnormalised) pool arrays: features, targets, wall mask, near-wall mask, wall-group counts."""
+    """Raw (unnormalised) pool arrays: features, targets, wall mask, near-wall mask, wall-group counts.
+
+    Each case is written straight into the final arrays: the submitted model's pool is 9.4 GB, so holding a second
+    copy to stack would double the memory needed.
+    """
     rng = np.random.default_rng(seed)
-    feats, targs, walls, nears, n_wall = [], [], [], [], []
-    for name, case in zip(names, cases, strict=True):
+    pool: list[np.ndarray] = []
+    n_wall: list[int] = []
+    for i, (name, case) in enumerate(zip(names, cases, strict=True)):
         if case.name != name:
             raise ValueError(f"case order mismatch: {case.name} != {name}")
-        f, t, w, nr, nw = _pool_rows(case, n_points, wall_scale, prior, rng, columns, use_near_wall)
-        for rows, value in zip((feats, targs, walls, nears, n_wall), (f, t, w, nr, nw), strict=True):
-            rows.append(value)
-    return np.stack(feats), np.stack(targs), np.stack(walls), np.stack(nears), np.asarray(n_wall)
+        *rows, nw = _pool_rows(case, n_points, wall_scale, prior, rng, columns, use_near_wall)
+        if not pool:
+            pool = [np.empty((len(names), *r.shape), dtype=r.dtype) for r in rows]
+        for array, r in zip(pool, rows, strict=True):
+            array[i] = r
+        n_wall.append(nw)
+    feats, targs, walls, nears = pool
+    return feats, targs, walls, nears, np.asarray(n_wall)
 
 
 def fit_flow_norm(features: np.ndarray, target: np.ndarray, cond: np.ndarray, columns: list[int]) -> FlowNorm:
@@ -483,12 +496,32 @@ def mean_metrics(per_case: list[dict[str, float]], prefix: str = "") -> dict[str
     return {f"{prefix}{k}": float(np.mean([m[k] for m in per_case])) for k in per_case[0]}
 
 
+# Per-case columns written by ``benchmark_validation`` (the profile series stay out: they are long arrays).
+PER_CASE_COLUMNS = (
+    "case_id", "aoa_deg", "reynolds", "flow_domain_velocity_rel_l2", "flow_domain_pressure_rel_l2",
+    "surface_pressure_rel_l2", "surface_wall_shear_rel_l2", "cd_pred", "cd_true", "cl_pred", "cl_true",
+)
+
+
+def write_per_case(path: Path, cases: list[dict[str, Any]]) -> None:
+    """One row per validation case, to find the cases that cost the most score."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(PER_CASE_COLUMNS))
+        writer.writeheader()
+        for c in cases:
+            params = parse_case_name(c["case_id"])
+            writer.writerow({**{k: c[k] for k in PER_CASE_COLUMNS if k in c},
+                             "aoa_deg": params.aoa_deg, "reynolds": round(params.reynolds)})
+
+
 def benchmark_validation(
-    preds: dict[str, np.ndarray], dataset_root: Path, split: splits.SplitId, cache_dir: Path | None, log: Log = print
+    preds: dict[str, np.ndarray], dataset_root: Path, split: splits.SplitId, cache_dir: Path | None, log: Log = print,
+    per_case_path: Path | None = None,
 ) -> dict[str, float]:
     """FluidsBench overall and component scores on validation (training) cases.
 
-    ``preds`` maps case name -> (N, >=3) dimensionless prediction (u/U, v/U, Cp, ...).
+    ``preds`` maps case name -> (N, >=3) dimensionless prediction (u/U, v/U, Cp, ...). With ``per_case_path``,
+    each case's own metrics are also written there as CSV.
     """
     from .benchmark_score import aggregate, component_breakdown, score_case
 
@@ -499,6 +532,8 @@ def benchmark_validation(
                                 split, cache_dir))
         if i % 40 == 0:
             log(f"    scored {i}/{len(preds)} cases")
+    if per_case_path is not None:
+        write_per_case(per_case_path, cases)
     values = aggregate(cases)
     return {**values, **component_breakdown(values)}
 
@@ -526,9 +561,12 @@ def training_pool(
         train_names, cases(), cfg.pool_points, cfg.wall_scale, cfg.prior, cfg.seed, columns, cfg.near_wall,
     )
     norm = fit_flow_norm(feats, targs, cond_train, columns)
+    for array, mean, std in ((feats, norm.feat_mean, norm.feat_std), (targs, norm.target_mean, norm.target_std)):
+        array -= mean  # in place: no second copy of the pool
+        array /= std
     pool = Pool(
-        features=torch.as_tensor((feats - norm.feat_mean) / norm.feat_std),
-        target=torch.as_tensor((targs - norm.target_mean) / norm.target_std),
+        features=torch.as_tensor(feats),
+        target=torch.as_tensor(targs),
         wall=torch.as_tensor(walls),
         n_wall=torch.as_tensor(n_wall),
         cond=torch.as_tensor((cond_train - norm.cond_mean) / norm.cond_std),
@@ -559,6 +597,29 @@ def train_epoch(
     return float(np.mean(losses))
 
 
+# Training state saved every this many epochs (and at the last), so a job killed at its time limit resumes from the
+# last save instead of epoch 1. 25 epochs took 17-26 min per task on Iridis (sweep full-sweep2, 16 cores).
+CHECKPOINT_EVERY = 25
+CHECKPOINT_FILE = "checkpoint.pt"
+
+
+def save_checkpoint(path: Path, state: dict[str, Any]) -> None:
+    """Write via a temporary file, so a kill mid-write leaves the previous checkpoint intact."""
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)
+
+
+def load_checkpoint(path: Path, cfg: FlowTrainConfig, train_names: list[str]) -> dict[str, Any] | None:
+    """The saved training state in ``path``, if any, after checking it is for this config and these cases."""
+    if not path.exists():
+        return None
+    state: dict[str, Any] = torch.load(path, map_location="cpu", weights_only=False)
+    if state["config"] != cfg.model_dump() or state["train_cases"] != train_names:
+        raise ValueError(f"{path} is from a different config or case list; delete it to start again")
+    return state
+
+
 def train_flow(
     train_names: list[str],
     val_names: list[str] | None,
@@ -569,10 +630,12 @@ def train_flow(
     dataset_root: Path | None = None,
     device: torch.device | None = None,
     log: Log = print,
+    checkpoint_every: int = CHECKPOINT_EVERY,
 ) -> dict[str, float]:
     """Train one flow model and save it; with ``val_names`` also evaluate on their full meshes.
 
-    ``dataset_root`` enables the FluidsBench score of the validation cases at the end.
+    ``dataset_root`` enables the FluidsBench score of the validation cases at the end. Training resumes from
+    ``out_dir/checkpoint.pt`` when one exists, and continues exactly as an uninterrupted run would.
     """
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(cfg.seed)
@@ -605,24 +668,49 @@ def train_flow(
     gen = torch.Generator().manual_seed(cfg.seed)
     log(f"  model: {sum(p.numel() for p in model.parameters()):,} parameters")
 
-    final: dict[str, float] = {}
-    with open(out_dir / "log.csv", "w", newline="", encoding="utf-8") as log_file:
-        writer: csv.DictWriter[str] | None = None
-        for epoch in range(1, cfg.epochs + 1):
-            train_loss = train_epoch(model, opt, sched, pool, cfg, gen, device)
-            if epoch % cfg.eval_every and epoch != cfg.epochs:
-                continue
-            row: dict[str, float] = {"epoch": epoch, "time_s": round(time.time() - t0, 1), "train_loss": train_loss}
+    checkpoint_path = out_dir / CHECKPOINT_FILE
+    rows: list[dict[str, float]] = []
+    start_epoch, elapsed_before = 1, 0.0
+    saved = load_checkpoint(checkpoint_path, cfg, train_names)
+    if saved is not None:
+        model.load_state_dict(saved["model"])
+        opt.load_state_dict(saved["optimizer"])
+        sched.load_state_dict(saved["scheduler"])
+        gen.set_state(saved["generator"])
+        rows, start_epoch, elapsed_before = saved["log_rows"], saved["epoch"] + 1, saved["elapsed_s"]
+        log(f"  resumed from {checkpoint_path.name} at epoch {saved['epoch']}")
+    t_start = time.time()
+
+    def elapsed() -> float:
+        """Seconds since this run first started, across resumes."""
+        return elapsed_before + time.time() - t_start
+
+    def write_log() -> None:
+        if rows:
+            with open(out_dir / "log.csv", "w", newline="", encoding="utf-8") as log_file:
+                writer = csv.DictWriter(log_file, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+
+    write_log()
+    for epoch in range(start_epoch, cfg.epochs + 1):
+        train_loss = train_epoch(model, opt, sched, pool, cfg, gen, device)
+        if epoch % cfg.eval_every == 0 or epoch == cfg.epochs:
+            row: dict[str, float] = {"epoch": epoch, "time_s": round(elapsed(), 1), "train_loss": train_loss}
             if val_cases:
                 preds = predict_validation()
                 row.update(mean_metrics([field_metrics(preds[c.name], c) for c in val_cases], "val_"))
-            final = dict(row)
-            if writer is None:
-                writer = csv.DictWriter(log_file, fieldnames=list(row))
-                writer.writeheader()
-            writer.writerow(row)
-            log_file.flush()
+            rows.append(row)
+            write_log()
             log("  " + "  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in row.items()))
+        if epoch % checkpoint_every == 0 or epoch == cfg.epochs:
+            save_checkpoint(checkpoint_path, {
+                "model": model.state_dict(), "optimizer": opt.state_dict(), "scheduler": sched.state_dict(),
+                "generator": gen.get_state(), "epoch": epoch, "elapsed_s": elapsed(), "log_rows": rows,
+                "config": cfg.model_dump(), "train_cases": train_names,
+            })
+            log(f"  checkpoint at epoch {epoch}/{cfg.epochs}, {elapsed():.0f} s")
+    final: dict[str, float] = dict(rows[-1]) if rows else {}
 
     torch.save(
         {
@@ -646,19 +734,21 @@ def train_flow(
     if val_cases and dataset_root is not None:
         log("  FluidsBench score on the validation cases...")
         preds = predict_validation()
-        bench = benchmark_validation(preds, dataset_root, cfg.split, cache_dir, log)
+        bench = benchmark_validation(preds, dataset_root, cfg.split, cache_dir, log, out_dir / "val_cases.csv")
         final.update({f"bench_{k}": v for k, v in bench.items()})
         log(f"  FluidsBench overall score (validation): {bench['overall_score']:.1f}")
         if gp is not None:
             projected = {c.name: drag_projected(preds[c.name], c, wall_forces.load_weights(cache_dir, c.name),
                                                 float(gp.predict(cond_val[j:j + 1])[0]))
                          for j, c in enumerate(val_cases)}
-            bench_p = benchmark_validation(projected, dataset_root, cfg.split, cache_dir, log)
+            bench_p = benchmark_validation(projected, dataset_root, cfg.split, cache_dir, log,
+                                           out_dir / "val_cases_proj.csv")
             final.update({f"bench_proj_{k}": v for k, v in bench_p.items()})
             log(f"  FluidsBench overall score with drag projection (validation): {bench_p['overall_score']:.1f}")
     (out_dir / "metrics.json").write_text(json.dumps(final, indent=2), encoding="utf-8")
     (out_dir / "config.json").write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
-    log(f"  done in {time.time() - t0:.0f} s")
+    checkpoint_path.unlink(missing_ok=True)  # metrics.json now marks the run finished
+    log(f"  done in {elapsed():.0f} s")
     return final
 
 

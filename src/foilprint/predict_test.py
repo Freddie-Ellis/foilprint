@@ -45,7 +45,7 @@ import numpy as np
 import torch
 
 from . import drag_gp, paths, splits
-from .flow_data import case_from_meshes, case_wall_fields, read_meshes
+from .flow_data import case_from_meshes, case_wall_fields, panel_solution, read_meshes
 from .flow_sweep import SHAPE_ENCODER_FILE
 from .models.autoencoder import MultiTaskShapeAE
 from .models.flow import FiLMFlowNet
@@ -68,9 +68,10 @@ from .wall_forces import wall_force_weights_from_meshes
 # ------------------------------------------------------------ settings
 SWEEP_DIR: Path = paths.RUNS_DIR / "flow" / "full-sweep2"  # its selection.json names the refit candidate
 DATA_ROOT: Path = paths.DATASET_ROOT
+REFIT_FOLDER: str = "final-gpu"  # in SWEEP_DIR: final_training's GPU model ("final" is the CPU refit from Iridis)
 OUT_DIR: Path = paths.RUNS_DIR / "submission" / "full-sweep2"
 # Timed repetitions over the whole split; the protocol reports the lower median. Predictions are written once.
-REPEATS: int = 1  # TODO: decide 1 or 3 once one repetition's time is known (3 repeats the whole campaign).
+REPEATS: int = 1
 WARMUP_CASES: int = 1  # predicted before timing starts, then again inside the timed campaign
 DEVICE: str = "cuda" if torch.cuda.is_available() else "cpu"
 # A fold model (e.g. runs/flow/full-fold0-panels300/fold0) to check the pipeline on its validation cases instead.
@@ -103,7 +104,7 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def refit_dir(sweep_dir: Path) -> tuple[Path, bool]:
+def refit_dir(sweep_dir: Path, refit_folder: str = REFIT_FOLDER) -> tuple[Path, bool]:
     """The refit model folder of the sweep's chosen candidate, and whether to apply the drag projection.
 
     The projection is applied when the candidate's mean validation score with it is at least the score without
@@ -116,7 +117,7 @@ def refit_dir(sweep_dir: Path) -> tuple[Path, bool]:
     row = next(r for r in selection["candidates"] if r["name"] == chosen)
     with_proj = "bench_proj_overall_score" in row and (
         row["bench_proj_overall_score"]["mean"] >= row["bench_overall_score"]["mean"])
-    return sweep_dir / "final" / chosen, with_proj
+    return sweep_dir / refit_folder / chosen, with_proj
 
 
 def load_predictor(model_dir: Path, use_projection: bool, device: torch.device, refit: bool) -> Predictor:
@@ -154,9 +155,10 @@ def load_predictor(model_dir: Path, use_projection: bool, device: torch.device, 
 
 def predict_meshes(p: Predictor, name: str, mesh: Any, airfoil: Any) -> np.ndarray:
     """One case's dimensionless prediction (N, 3): u/U, v/U, Cp, at the internal mesh points in native order."""
-    case = case_from_meshes(name, mesh, airfoil, with_targets=False, panels=p.cfg.prior_panels)
+    sol = panel_solution(name, p.cfg.prior_panels)
+    case = case_from_meshes(name, mesh, airfoil, with_targets=False, sol=sol, device=p.device)
     if p.cfg.nearest_wall_features:
-        case.wall_fields = case_wall_fields(name, case.position, p.cfg.prior_panels)
+        case.wall_fields = case_wall_fields(name, case.position, sol=sol)
     z = encode_with(p.encoder, p.encoder_state, [name], None, p.device)
     cond = conditions([name], z)
     pred = predict_case(p.model, case, cond[0], p.norm, p.cfg.wall_scale, p.cfg.prior, p.device, columns=p.columns)
@@ -245,10 +247,11 @@ def run_campaign(
 def run_predict_test(
     sweep_dir: Path = SWEEP_DIR, data_root: Path = DATA_ROOT, out_dir: Path = OUT_DIR, repeats: int = REPEATS,
     warmup_cases: int = WARMUP_CASES, device_name: str = DEVICE, log: splits.Log = print,
+    refit_folder: str = REFIT_FOLDER,
 ) -> dict[str, Any]:
     """Write the test predictions and the timing record; returns the timing record."""
     device = torch.device(device_name)
-    model_dir, use_projection = refit_dir(sweep_dir)
+    model_dir, use_projection = refit_dir(sweep_dir, refit_folder)
     t_setup = time.perf_counter()
     p = load_predictor(model_dir, use_projection, device, refit=True)
     names = splits.evaluation_cases(p.cfg.split)
@@ -282,7 +285,7 @@ def run_predict_test(
         "campaign_wall_time_seconds": median["wall_time_seconds"],
         "precision": "float32", "points_per_forward_pass": 65536,
         "timed_region": "per case, from meshes in host memory to predictions in host memory: panel prior, "
-                        "nearest-wall fields, shape encoding, flow network, drag projection, denormalising. "
+                        "nearest wall fields, shape encoding, flow network, drag projection, denormalising. "
                         "Mesh reads and prediction writes are outside it; cases run one after another.",
         "hardware": hardware(device), "code": git_commit(), "runs": runs,
     }

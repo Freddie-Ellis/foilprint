@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import torch
 
 from foilprint import geometry, panel
 
@@ -49,3 +50,11 @@ def test_ordering_does_not_matter(naca0012: np.ndarray) -> None:
     a = panel.solve(naca0012, np.radians(5.0)).cl_kutta
     b = panel.solve(naca0012[::-1], np.radians(5.0)).cl_kutta
     assert a == pytest.approx(b, rel=1e-10)
+
+
+def test_torch_velocity_matches_numpy(naca0012: np.ndarray) -> None:
+    sol = panel.solve(naca0012, np.radians(6.0))
+    rng = np.random.default_rng(0)
+    points = np.vstack([sol.control_points + 1e-5 * sol.normals, rng.uniform(-3.0, 4.0, (500, 2))])
+    np.testing.assert_allclose(
+        sol.velocity_on(torch.device("cpu"), points, chunk=100), sol.velocity(points), rtol=0, atol=1e-10)

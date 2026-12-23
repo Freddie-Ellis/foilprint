@@ -174,11 +174,49 @@ def flow_graph(flow: FiLMFlowNet, n_feat: int, n_cond: int) -> Any:
         node.label = node_labels.get(node.id, node.label)
         if node.id in node_notes:
             node.notes = node_notes[node.id]
-        if node.group is not None and node.group.startswith("layers.") and node.type == "dense":
-            node.notes = FILM_LAYER_NOTES
         if node.group == "film" and node.type == "dense":
             node.notes = FILM_GENERATOR_NOTES
+    for i in range(flow.depth):
+        name_film_layer(graph, i + 1, [n for n in graph.nodes if n.group == f"layers.{i}"])
     return graph
+
+
+def name_film_layer(graph: Any, number: int, nodes: list[Any]) -> None:
+    """Name one FiLM layer's traced operations by their role in h <- h + GELU((1 + gamma) W h + beta).
+
+    The trace gives them in forward order: gamma and beta (slices of the generator output), 1 + gamma, W h,
+    the product, + beta with the GELU, and the skip connection. The layer view titles its columns with node
+    ids, so the ids are renamed too, not only the labels.
+    """
+    roles = [("getitem", "gamma", "γ: scale", r"This layer's $\gamma$ (256 numbers), sliced from the FiLM generator."),
+             ("getitem", "beta", "β: shift", r"This layer's $\beta$ (256 numbers), sliced from the FiLM generator."),
+             ("add", "one_plus_gamma", "1 + γ",
+              r"$1 + \gamma$: the generator's last layer starts at zero, so each layer starts as 1×."),
+             ("Linear", "W_h", "W h", FILM_LAYER_NOTES),
+             ("mul", "times_1_plus_gamma", "× (1 + γ)", r"Scales each of the 256 channels of $W h$ by its $1 + \gamma$."),
+             ("add", "plus_beta_GELU", "+ β, GELU", r"Shifts each channel by $\beta$, then applies GELU."),
+             ("add", "plus_h_skip", "+ h (skip)",
+              r"Adds the layer's input $h$ back: a residual layer, so it learns a change to $h$.")]
+    kinds = [n.kind for n in nodes]
+    if kinds != [kind for kind, _, _, _ in roles]:
+        raise ValueError(f"FiLM layer trace changed ({kinds}); update name_film_layer")
+    for node, (_, slug, label, notes) in zip(nodes, roles, strict=True):
+        rename_node(graph, node.id, f"{slug}_{number}")
+        node.label, node.notes = label, notes
+
+
+def rename_node(graph: Any, old: str, new: str) -> None:
+    """Change a traced node's id everywhere the graph refers to it: the node, its edges and its weights."""
+    if any(n.id == new for n in graph.nodes):
+        raise ValueError(f"node id {new!r} is already taken")
+    for node in graph.nodes:
+        if node.id == old:
+            node.id = new
+    for edge in graph.edges:
+        edge.source = new if edge.source == old else edge.source
+        edge.target = new if edge.target == old else edge.target
+    if isinstance(graph.weights, dict) and old in graph.weights:
+        graph.weights[new] = graph.weights.pop(old)
 
 
 def build_system() -> neurolume.System:
@@ -188,7 +226,7 @@ def build_system() -> neurolume.System:
     enc_cfg = enc_state["config"]
     ae = MultiTaskShapeAE(n_in=n_in, latent=enc_cfg["latent"], hidden=enc_cfg["hidden"], n_alphas=len(PANEL_ALPHAS_DEG))
     ae.load_state_dict(enc_state["model"])
-    flow_cfg = FlowTrainConfig(**flow_state["config"])
+    flow_cfg = FlowTrainConfig.from_saved(flow_state["config"])
     norm = FlowNorm.from_dict(flow_state["norm"])
     n_feat, n_cond = len(norm.feat_mean), len(norm.cond_mean)
     flow = FiLMFlowNet(n_feat, n_cond, N_OUT, flow_cfg.width, flow_cfg.depth, flow_cfg.cond_hidden)

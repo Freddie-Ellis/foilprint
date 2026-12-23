@@ -1,0 +1,28 @@
+# Flow-model sweep on the AirfRANS `scarce` split (200 training cases), run on Kaggle by foilprint.kaggle_sweep.
+# Results: runs/flow/scarce-sweep1/.
+#
+# The model settings are the ones chosen for `full` (wall-share-0.1). What `full` cannot tell us is how long to train on
+# a quarter of the data, so that is what this sweep compares. Each fold trains on 160 cases: 20 steps per epoch.
+# 2 candidates x 5 folds = 10 tasks.
+
+split = "scarce"
+run_name = "scarce-sweep1"
+shape_run = "scarce-kaggle"
+k = 5
+folds = [0, 1, 2, 3, 4]
+# Shape-encoder settings, compared on the same folds. 1300 epochs is about as many steps as `full` took in 400.
+shape_candidates = [{ epochs = 400 }, { epochs = 1300 }]
+
+[base]
+points_per_case = 8192
+pool_points = 131072
+wall_fraction = 0.1
+eval_every = 250
+
+[[candidates]]
+name = "steps-25k"
+settings = { epochs = 1250 }
+
+[[candidates]]
+name = "steps-50k"       # the step budget used for `full`
+settings = { epochs = 2500 }
