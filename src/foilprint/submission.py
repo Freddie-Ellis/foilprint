@@ -79,10 +79,11 @@ DATA_USE_NOTES: dict[str, str] = {
     ),
     "scarce": (
         "Test cases were not used for training, normalisation, model selection or early stopping. Every weight and "
-        "statistic of this model comes from the 200 official training cases of the scarce split. Its network design and "
-        "settings were chosen earlier, for our entry on the full split, on validation folds of that split's 800 "
-        "official training cases; 600 of those are not scarce training cases, and none is a test case. The training "
-        "length and the drag model were chosen on validation folds of the 200 scarce training cases."
+        "statistic of this model comes from the 200 official training cases of the scarce split. The network is the same "
+        "as in our full split entry, with an improved drag correction. In cross validation, one airfoil with separated "
+        "flow and very high drag distorted the drag model for the other airfoils, so the drag model now uses the "
+        "logarithm of drag and the panel method's suction peak. That airfoil itself is still predicted poorly when held "
+        "out. The training length and the drag model were chosen on validation folds of the 200 scarce training cases."
     ),
 }
 # Where the `scarce` drag GP's two options came from, as named on the leaderboard.
@@ -409,7 +410,8 @@ def methodology(m: Model, sweep: SweepConfig, separate_note: str, training: Json
              "selection_rule": "Maximum marginal likelihood fit on the official training cases." if cid == "drag_gp"
                                else "Last epoch of the fixed training budget; settings chosen by 5 fold "
                                     "cross validation on the official training cases"
-                                    + ("." if f.split == "full" else " (see the record note).")}
+                                    + ("." if f.split == "full" else " of the full split (network) and the scarce "
+                                       "split (training length).")}
             for cid, (components, role) in roles.items()
         ],
         "inference_compute": inference_compute(timing),

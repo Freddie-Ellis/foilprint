@@ -163,7 +163,7 @@ def test_scarce_entry_describes_its_drag_model_and_data_use(tmp_path: Path) -> N
     method = _run_scarce(tmp_path)["participant"]["methodology"]
     gp = next(c for c in method["architecture"]["components"] if c["id"] == "drag-gp")["description"]
     assert "logarithm of pressure drag" in gp and "suction peak" in gp and "Stochos DIM-GP" in gp
-    assert "600 of those are not scarce training cases" in method["record_note"]
+    assert "same as in our full split entry" in method["record_note"]
     notes = method["training"]["stages"][1]["compute"]["measurement_notes"]
     assert "10 runs, 10.0 GPU hours" in notes and "was 82.00 with" in notes and "92.00 with the one used" in notes
     assert "fitted in 69 s on a laptop CPU (Laptop CPU)" in notes and "Iridis" not in notes and "EPYC" not in notes

@@ -635,7 +635,7 @@ drag correction:
 - **Decision:** `scarce` uses both. `refit_drag` refitted the final model's drag GP on all 200 training cases (network
   unchanged), and `submission.py` describes the options, credits the entries above and gives both fold means.
 - The network's design was chosen on `full`'s 800 training cases, 600 of which are not `scarce` training cases (none is
-  a test case). The submission's record note says so.
+  a test case). The submission says the network is the same as `full`'s, with settings chosen on `full`'s training cases.
 
 ## 25. The official `scarce` test score: 96.00
 
