@@ -8,13 +8,17 @@ import numpy as np
 import pytest
 import torch
 
-from foilprint import splits, submission, wall_forces
+from foilprint import paths, splits, submission, wall_forces
 from foilprint.compute_accounting import parse_elapsed, read_jobs, stage_compute
 from foilprint.drag_gp import DragGP
+from foilprint.flow_sweep import load_sweep
 from foilprint.models.autoencoder import MultiTaskShapeAE
 from foilprint.models.flow import FiLMFlowNet
 from foilprint.train_flow import N_OUT, FlowTrainConfig
 from foilprint.train_shape import ShapeTrainConfig
+
+FULL_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_full.toml"  # whichever split the settings name
+SCARCE_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_scarce.toml"
 
 SACCT = """JobID|JobName|State|Elapsed|AllocCPUS|NodeList|Start|End
 100|fp_prepare|TIMEOUT|08:00:00|32|red6084|2026-12-19T14:00:00|2026-12-19T22:00:00
@@ -54,18 +58,21 @@ def test_unfinished_stage_is_refused(sacct: Path) -> None:
         stage_compute(read_jobs(sacct), "fp_refit")
 
 
-def _write_entry(root: Path) -> None:
+def _write_entry(root: Path, split: splits.SplitId = "full") -> None:
     """A stand-in for ``predict_test``'s output: untrained models of the real sizes and tiny predictions."""
     shape_cfg = ShapeTrainConfig()
     n_in = 4 * shape_cfg.n_per_side
     encoder = MultiTaskShapeAE(n_in=n_in)
     torch.save({"config": shape_cfg.model_dump(), "model": encoder.state_dict(),
                 "norm": {"shape": (np.zeros(n_in), np.ones(n_in))}}, root / "shape_encoder.pt")
-    cfg = FlowTrainConfig(epochs=625, points_per_case=8192, pool_points=131072, wall_fraction=0.1)
+    scarce = split == "scarce"
+    cfg = FlowTrainConfig(split=split, epochs=625, points_per_case=8192, pool_points=131072, wall_fraction=0.1,
+                          drag_gp_log=scarce, drag_gp_suction_peak=scarce)
+    n_gp = 18 + scarce
     flow = FiLMFlowNet(18, 18, N_OUT, cfg.width, cfg.depth, cfg.cond_hidden)
     train = [f"train{i}" for i in range(10)]
     torch.save({"config": cfg.model_dump(), "model": flow.state_dict(), "train_cases": train}, root / "model.pt")
-    DragGP(np.zeros(18), np.ones(18), 0.0, 1.0, np.zeros(20), np.zeros((10, 18)), np.zeros(10)).save(
+    DragGP(np.zeros(n_gp), np.ones(n_gp), 0.0, 1.0, np.zeros(n_gp + 2), np.zeros((10, n_gp)), np.zeros(10)).save(
         root / "drag_gp.npz")
     for i, name in enumerate(train):
         path = wall_forces.weights_path(root / "cache", name)
@@ -89,20 +96,40 @@ def _write_entry(root: Path) -> None:
                                     "resumed": False}},
     }), encoding="utf-8")
     (root / "predictions").mkdir()
-    for i, name in enumerate(splits.evaluation_cases("full")):
+    for i, name in enumerate(splits.evaluation_cases(split)):
         np.savez(root / "predictions" / f"{name}.npz", internal_points=np.zeros((50 + i, 2)),
                  airfoil_points=np.zeros((10, 2)))
 
 
 def _run(root: Path, sacct: Path) -> dict[str, Any]:
-    return submission.run_submission(root, submission.SWEEP_CONFIG, sacct, "foilprint-test-v1", "A Person",
+    return submission.run_submission(root, FULL_SWEEP, sacct, "foilprint-test-v1", "A Person",
                                      "An Institution", "CC-BY-4.0", root / "cache", log=lambda _: None)
 
 
-def test_entry_files_match_fluidsbench_schemas(tmp_path: Path, sacct: Path) -> None:
+def _run_scarce(root: Path) -> dict[str, Any]:
+    """The `scarce` entry, with a stand-in sweep, drag refit and drag option scores; no sacct record is needed."""
+    (root / "refit_drag.json").write_text(json.dumps({"wall_seconds": 69.0, "hardware": {"cpu_model": "Laptop CPU"}}),
+                                          encoding="utf-8")
+    sweep = load_sweep(SCARCE_SWEEP).model_copy(update={"run_name": str(root / "sweep")})  # an absolute path wins
+    for i in sweep.folds:
+        (root / f"fold{i}.json").write_text(json.dumps({"scores": {
+            "submitted": {"overall_score": 80.0 + i}, "log+peak": {"overall_score": 90.0 + i}}}), encoding="utf-8")
+        for c in sweep.candidates:
+            folder = sweep.out_dir / c.name / f"fold{i}"
+            folder.mkdir(parents=True)
+            (folder / "metrics.json").write_text(json.dumps({"time_s": 3600.0}), encoding="utf-8")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(submission, "load_sweep", lambda _: sweep)
+        return submission.run_submission(root, SCARCE_SWEEP, root / "no-sacct.txt", "foilprint-test-v1", "A Person",
+                                         "An Institution", "CC-BY-4.0", root / "cache", log=lambda _: None,
+                                         scores_dir=root)
+
+
+@pytest.mark.parametrize("split", ["full", "scarce"])
+def test_entry_files_match_fluidsbench_schemas(tmp_path: Path, sacct: Path, split: splits.SplitId) -> None:
     jsonschema = pytest.importorskip("jsonschema")
-    _write_entry(tmp_path)
-    _run(tmp_path, sacct)
+    _write_entry(tmp_path, split)
+    _run(tmp_path, sacct) if split == "full" else _run_scarce(tmp_path)
     config = json.loads((tmp_path / "package-config.json").read_text(encoding="utf-8"))
     rows = [json.loads(r) for r in (tmp_path / "discretization-cases.jsonl").read_text(encoding="utf-8").splitlines()]
 
@@ -122,12 +149,30 @@ def test_entry_files_match_fluidsbench_schemas(tmp_path: Path, sacct: Path) -> N
         check({"$defs": spatial["$defs"], **spatial["properties"][part]}, config["spatial_discretization"][part])
     for row in rows:
         check(case, row)
-    assert [r["case_id"] for r in rows] == splits.evaluation_cases("full")
+    assert [r["case_id"] for r in rows] == splits.evaluation_cases(split)
 
     for stage in config["participant"]["methodology"]["training"]["stages"]:
         assert len(stage["random_seeds"]) == stage["run_count"]  # FluidsBench wants one seed per run
     arch = config["participant"]["methodology"]["architecture"]
-    assert arch["total_parameter_count"] == sum(c["parameter_count"] for c in arch["components"]) == 1_080_128
+    assert arch["total_parameter_count"] == sum(c["parameter_count"] for c in arch["components"]) == (
+        1_080_128 if split == "full" else 1_080_129)  # one more length scale in the drag GP
+
+
+def test_scarce_entry_describes_its_drag_model_and_data_use(tmp_path: Path) -> None:
+    _write_entry(tmp_path, "scarce")
+    method = _run_scarce(tmp_path)["participant"]["methodology"]
+    gp = next(c for c in method["architecture"]["components"] if c["id"] == "drag-gp")["description"]
+    assert "logarithm of pressure drag" in gp and "suction peak" in gp and "Stochos DIM-GP" in gp
+    assert "600 of those are not scarce training cases" in method["record_note"]
+    notes = method["training"]["stages"][1]["compute"]["measurement_notes"]
+    assert "10 runs, 10.0 GPU hours" in notes and "was 82.00 with" in notes and "92.00 with the one used" in notes
+    assert "fitted in 69 s on a laptop CPU (Laptop CPU)" in notes and "Iridis" not in notes and "EPYC" not in notes
+
+
+def test_sweep_of_another_split_is_refused(tmp_path: Path, sacct: Path) -> None:
+    _write_entry(tmp_path, "scarce")
+    with pytest.raises(ValueError, match="predictions are for scarce"):
+        _run(tmp_path, sacct)
 
 
 def test_package_config_has_the_template_keys(tmp_path: Path, sacct: Path) -> None:

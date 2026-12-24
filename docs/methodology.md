@@ -8,7 +8,8 @@ dropped, see [history.md](history.md). For an interactive diagram, open
 **Current result:** FluidsBench score on held-out training airfoils, mean of 5 folds: **95.5** (sweep `full-sweep2`,
 candidate `wall-share-0.1`, one seed; history.md, section 20). Folds 0–3 score 97.4–97.8 and fold 4 87.2, because of two
 airfoils with separated flow. Not the official test score, which was computed once, for the model trained on all
-800 airfoils: 97.92 (history.md, section 23).
+800 airfoils: 97.92 (history.md, section 23). The separate `scarce` model, trained on 200 airfoils, scored 96.00
+(history.md, section 25).
 
 ```mermaid
 flowchart LR
@@ -157,6 +158,10 @@ without it (91.5). It corrects only the drag, not the fields, so the two add up:
 projection costs up to 0.45 points in most runs. But it gained 0.2 to 2.6 on fold 1, where raw drag was poor, and the
 final refit has no validation fold to show such a failure (history.md, section 20).
 
+**For `scarce`** it matters more: 160 airfoils per fold leave the network's own drag poor on some folds. Its GP models
+log drag and also takes the panel method's suction peak, which raised the 5-fold mean from 88.99 to 90.17, against 87.12
+with no projection (history.md, section 24).
+
 It is on by default (`drag_projection = True`). Training scores both versions: raw (`bench_*`) and projected
 (`bench_proj_*`).
 
@@ -271,6 +276,7 @@ saved with them switched off):
 | `flow_sweep.py` | k-fold sweeps as Slurm steps (see [hpc.md](hpc.md)) |
 | `time_steps.py` | training speed on a machine, for Slurm settings |
 | `final_training.py`, `kaggle_bundle.py` | the submitted model's training on one GPU, and its upload (see [kaggle.md](kaggle.md)) |
+| `refit_drag.py` | the `scarce` model's drag GP, refitted with log drag and the suction peak |
 | `kaggle_sweep.py` | a whole sweep and the final model in one Kaggle session (the `scarce` split) |
 | `predict_test.py` | test-case predictions and inference timing for the submission |
 | `submission.py`, `compute_accounting.py` | the submission's other files; sweep compute from Slurm records |

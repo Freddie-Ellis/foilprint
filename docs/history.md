@@ -587,6 +587,80 @@ An earlier start of the same evaluation was stopped at 101 of 200 cases, before 
 
 This score must not guide any further choices for this split: a new version is chosen on the validation folds.
 
+## 24. Log drag and the suction peak (for `scarce`)
+
+On `scarce`, one airfoil (`50.077_-4.416_2.834_4.029_1.0_5.156`, 5.2% thick, at −4.4°) has the highest drag of the 200
+training cases: Cd 0.046, against a median of 0.011. The drag GP misses it when it is held out (fold 0), and its
+neighbours were predicted too high when it is trained on. Two options were added to the drag GP, both already used by
+published entries:
+
+- `drag_gp_log`: model log(Cd_p), as Stochos DIM-GP, Simullus-AeroPhys, the potential-flow Transolver ensemble and the
+  5-member panel-prior FiLM ensemble do.
+- `drag_gp_suction_peak`: add the panel method's lowest wall Cp to the inputs, as most of those entries do.
+
+GP alone, R² of the pressure drag on each `scarce` fold (40 validation cases, shape encoder trained for 400 epochs):
+
+| | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 | Mean | Median error |
+|---|---|---|---|---|---|---|---|
+| As submitted for `full` | 0.299 | 0.737 | 0.956 | 0.971 | 0.985 | 0.790 | 4.0% |
+| Log | 0.298 | 0.978 | 0.991 | 0.997 | 0.995 | 0.852 | 1.3% |
+| Peak | 0.312 | 0.736 | 0.994 | 0.993 | 0.994 | 0.806 | 1.5% |
+| **Log and peak** | 0.352 | 0.977 | 0.997 | 0.999 | 0.999 | **0.865** | 1.1% |
+
+- Neither predicts the stalled airfoil itself. Fold 0 without it: 0.990 before, 0.997 with both.
+- A turbulent boundary-layer separation estimate (Buri's parameter from the panel solution) as a further input added
+  nothing (0.864), and did not flag the stalled airfoil: it ranked 184th of 200.
+- Both options are off by default, so the submitted `full` model is unchanged.
+
+FluidsBench score of the Kaggle sweep's `steps-25k` folds (`scarce-sweep1`, 40 validation cases each), changing only the
+drag correction:
+
+| | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 | Mean | Cd R² mean |
+|---|---|---|---|---|---|---|---|
+| No correction | 74.02 | 75.17 | 95.65 | 95.49 | 95.29 | 87.12 | 0.540 |
+| As submitted for `full` | 71.62 | 86.13 | 95.53 | 95.70 | 95.95 | 88.99 | 0.787 |
+| Log | 71.61 | 89.55 | 96.11 | 96.31 | 96.10 | 89.94 | 0.848 |
+| Peak | 71.81 | 86.16 | 96.17 | 96.24 | 96.09 | 89.30 | 0.804 |
+| **Log and peak** | 72.50 | 89.55 | 96.29 | 96.36 | 96.15 | **90.17** | **0.863** |
+
+- Log and peak beats the submitted correction on all five folds, and no correction on four. It still loses to no
+  correction on fold 0 (72.50 against 74.02), where the stalled airfoil (true Cd 0.046) is predicted at 0.010 with it
+  and 0.013 without.
+- Longer training did not help: `steps-50k` averaged 86.11 without correction and 88.67 with the submitted one.
+- The first two rows reproduce the scores saved by the training run. The options were chosen on these same folds, so
+  90.17 may be slightly high.
+- Refitting the submitted GP on another computer moved single low-drag predictions by up to 33% (fold 3), but its R² by
+  at most 0.006. The log and peak fit did not change when its inputs were nudged by 1e-7.
+- Score files and scripts: `results/scarce-drag-options/` (not in git).
+- **Decision:** `scarce` uses both. `refit_drag` refitted the final model's drag GP on all 200 training cases (network
+  unchanged), and `submission.py` describes the options, credits the entries above and gives both fold means.
+- The network's design was chosen on `full`'s 800 training cases, 600 of which are not `scarce` training cases (none is
+  a test case). The submission's record note says so.
+
+## 25. The official `scarce` test score: 96.00
+
+The final `scarce` model (section 24, log drag and suction peak) was scored once by FluidsBench's evaluator on the 200
+test cases, on 24 December 2026. They are the same 200 test cases as for `full`.
+
+| | `scarce` test | `scarce` 5-fold mean | `full` test |
+|---|---|---|---|
+| **Overall** | **96.00** | 90.17 | 97.92 |
+| Field score | 92.33 | | 96.33 |
+| Force score | 99.54 | | 99.08 |
+| Diagnostic score | 99.81 | | 99.93 |
+| Velocity error | 0.698% | | 0.283% |
+| Pressure error | 1.192% | | 0.570% |
+| Surface pressure error | 1.115% | | 0.643% |
+| Wall shear error | 2.108% | | 0.920% |
+| Cd R² | 0.992 | 0.863 | 0.985 |
+
+- It is close to folds 2 to 4 (96.2 to 96.4). Folds 0 (72.50) and 1 (89.55) pull the fold mean down.
+- The gap to `full` is all in the fields; wall shear error more than doubles. The forces score slightly higher.
+- Against the `scarce` submission files in the repository on 23 December (latest version of each method), it would be
+  10th of 29, counting ours.
+
+This score must not guide any further choices for this split, nor for `full`, which has the same test cases.
+
 ## Ideas not yet tried
 
 - Fourier features of surface position and log wall distance (the nearest-wall inputs are in, section 17).

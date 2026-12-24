@@ -14,7 +14,8 @@ is needed) with an ARD kernel plus white noise:
 
 ``linear_mean=True`` first fits a least-squares linear mean in the inputs and
 puts the GP on the residual, so far from the data predictions fall back to a
-trend, not a constant. Hyperparameters maximise the log marginal likelihood
+trend, not a constant. ``log_target=True`` models the log of a positive target,
+so one very high value pulls its neighbours up less. Hyperparameters maximise the log marginal likelihood
 (analytic gradient, L-BFGS) from several starting length scales. Only numpy
 and scipy, both already dependencies.
 """
@@ -91,6 +92,7 @@ class DragGP:
     kernel: Kernel = "rbf"
     linear: np.ndarray = field(default_factory=lambda: np.zeros(0))  # [bias, slopes] on standardised x; empty = none
     chol: np.ndarray | None = None  # Cholesky of K, for the predictive variance
+    log_target: bool = False  # fitted to log(y); ``predict`` still returns y
 
     @property
     def length_scales(self) -> np.ndarray:
@@ -98,7 +100,7 @@ class DragGP:
 
     @property
     def noise_std(self) -> float:
-        """Fitted noise standard deviation in target units."""
+        """Fitted noise standard deviation in target units (of log(y) with ``log_target``)."""
         return float(np.exp(self.theta[-1]) * self.y_std)
 
     def _mean(self, xs: np.ndarray) -> np.ndarray:
@@ -110,10 +112,11 @@ class DragGP:
     def predict(self, x: np.ndarray) -> np.ndarray:
         """Posterior mean at ``x`` (n, d) raw inputs."""
         xs = (np.asarray(x, dtype=np.float64) - self.x_mean) / self.x_std
-        return self.y_mean + self.y_std * (self._mean(xs) + self._cross(xs) @ self.alpha)
+        y = self.y_mean + self.y_std * (self._mean(xs) + self._cross(xs) @ self.alpha)
+        return np.exp(y) if self.log_target else y
 
     def predict_std(self, x: np.ndarray) -> np.ndarray:
-        """Posterior standard deviation of the latent function at ``x`` (no noise), in target units."""
+        """Posterior standard deviation of the latent function at ``x`` (no noise), in the units of ``noise_std``."""
         if self.chol is None:
             raise ValueError("this GP was saved without its Cholesky factor")
         xs = (np.asarray(x, dtype=np.float64) - self.x_mean) / self.x_std
@@ -124,16 +127,16 @@ class DragGP:
     def save(self, path: Path) -> None:
         np.savez(path, x_mean=self.x_mean, x_std=self.x_std, y=np.array([self.y_mean, self.y_std]),
                  theta=self.theta, x_train=self.x_train, alpha=self.alpha, kernel=np.array(self.kernel),
-                 linear=self.linear)
+                 linear=self.linear, log_target=np.array(self.log_target))
 
     @classmethod
     def load(cls, path: Path) -> DragGP:
-        """Load a saved GP; files from before the kernel option are RBF with a constant mean."""
+        """Load a saved GP; files from before an option existed load with it off."""
         with np.load(path) as f:
             kernel: Kernel = str(f["kernel"]) if "kernel" in f.files else "rbf"  # type: ignore[assignment]
             linear = f["linear"] if "linear" in f.files else np.zeros(0)
             return cls(f["x_mean"], f["x_std"], float(f["y"][0]), float(f["y"][1]), f["theta"], f["x_train"],
-                       f["alpha"], kernel, linear)
+                       f["alpha"], kernel, linear, log_target="log_target" in f.files and bool(f["log_target"]))
 
 
 def fit_drag_gp(
@@ -142,6 +145,7 @@ def fit_drag_gp(
     kernel: Kernel = "rbf",
     linear_mean: bool = False,
     initial_length_scales: tuple[float, ...] = INITIAL_LENGTH_SCALES,
+    log_target: bool = False,
 ) -> DragGP:
     """Fit on raw inputs ``x`` (n, d) and targets ``y`` (n,): training cases only.
 
@@ -149,6 +153,10 @@ def fit_drag_gp(
     with the lowest negative log likelihood is kept.
     """
     x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    if log_target:
+        if (y <= 0).any():
+            raise ValueError("log_target needs positive targets")
+        y = np.log(y)
     x_mean, x_std = x.mean(0), x.std(0) + 1e-9
     y_mean, y_std = float(y.mean()), float(y.std()) or 1.0
     xs, ys = (x - x_mean) / x_std, (y - y_mean) / y_std
@@ -171,4 +179,4 @@ def fit_drag_gp(
     k += (np.exp(2 * theta[d + 1]) + JITTER) * np.eye(len(xs))
     chol = np.linalg.cholesky(k)
     alpha = np.linalg.solve(chol.T, np.linalg.solve(chol, ys))
-    return DragGP(x_mean, x_std, y_mean, y_std, theta, xs, alpha, kernel, linear, chol)
+    return DragGP(x_mean, x_std, y_mean, y_std, theta, xs, alpha, kernel, linear, chol, log_target)

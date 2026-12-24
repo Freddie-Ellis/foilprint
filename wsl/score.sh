@@ -4,14 +4,22 @@
 #     wsl -d Ubuntu-24.04 bash /mnt/c/dev/foilprint/wsl/score.sh validate   # checks the predictions; no score
 #     wsl -d Ubuntu-24.04 bash /mnt/c/dev/foilprint/wsl/score.sh evaluate   # THE score: once, for the final model only
 #     wsl -d Ubuntu-24.04 bash /mnt/c/dev/foilprint/wsl/score.sh package    # builds and verifies the result folder
+# For the `scarce` entry, add `scarce` after the step (validate, evaluate, package); without it the entry is `full`.
 # Each step can be repeated if it is interrupted; evaluate resumes the cases it has finished.
 
 set -euo pipefail
-step="${1:?usage: score.sh setup|validate|evaluate|package}"
+step="${1:?usage: score.sh setup|validate|evaluate|package [full|scarce]}"
+split="${2:-full}"
+# As in predict_test.py (FINAL_MODELS). Each split has its own folders, so one never overwrites the other.
+case "${split}" in
+    full) run="full-sweep2"; entry="my-entry"; work="work/foilprint" ;;
+    scarce) run="scarce-sweep1"; entry="my-entry-scarce"; work="work/foilprint-scarce" ;;
+    *) echo "unknown split: ${split}" >&2; exit 1 ;;
+esac
 foilprint="$(cd "$(dirname "$(realpath "$0")")/.." && pwd)"
-source_entry="${foilprint}/runs/submission/full-sweep2"
+source_entry="${foilprint}/runs/submission/${run}"
 dataset="${foilprint}/data/raw/Dataset"
-submission_id="foilprint-full-v1"  # as in src/foilprint/submission.py
+submission_id="foilprint-${split}-v1"  # as in src/foilprint/submission.py
 tools="${HOME}/fluidsbench-submission"
 venv="${HOME}/fb-venv"
 
@@ -29,19 +37,19 @@ cd "${tools}"
 source "${venv}/bin/activate"
 case "${step}" in
     validate)
-        mkdir -p my-entry/predictions
-        cp "${source_entry}"/{entry.json,package-config.json,discretization-cases.jsonl} my-entry/
-        cp "${source_entry}"/predictions/*.npz my-entry/predictions/
-        python scripts/airfrans.py validate-entry my-entry --dataset-root "${dataset}" --support-root support/airfrans
+        mkdir -p "${entry}/predictions"
+        cp "${source_entry}"/{entry.json,package-config.json,discretization-cases.jsonl} "${entry}/"
+        cp "${source_entry}"/predictions/*.npz "${entry}/predictions/"
+        python scripts/airfrans.py validate-entry "${entry}" --dataset-root "${dataset}" --support-root support/airfrans
         ;;
     evaluate)
-        python scripts/airfrans.py evaluate-entry my-entry --dataset-root "${dataset}" \
-            --support-root support/airfrans --output work/foilprint --resume
+        python scripts/airfrans.py evaluate-entry "${entry}" --dataset-root "${dataset}" \
+            --support-root support/airfrans --output "${work}" --resume
         ;;
     package)
-        cp "${source_entry}"/{package-config.json,discretization-cases.jsonl} my-entry/
-        python scripts/airfrans.py package --evaluation-root work/foilprint/evaluation \
-            --config my-entry/package-config.json --discretization-cases my-entry/discretization-cases.jsonl \
+        cp "${source_entry}"/{package-config.json,discretization-cases.jsonl} "${entry}/"
+        python scripts/airfrans.py package --evaluation-root "${work}/evaluation" \
+            --config "${entry}/package-config.json" --discretization-cases "${entry}/discretization-cases.jsonl" \
             --output "submissions/airfrans/${submission_id}"
         python scripts/airfrans.py verify-package "submissions/airfrans/${submission_id}"
         ;;

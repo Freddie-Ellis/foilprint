@@ -44,7 +44,8 @@ def test_train_flow_fits_the_drag_gp(tmp_path: Path) -> None:
     shape_cfg = ShapeTrainConfig(epochs=3, batch=6, n_per_side=16, hidden=32, latent=4, eval_every=3)
     train(names, None, shape_cfg, tmp_path / "shape", cache_dir=cache_dir, device=CPU, log=lambda _: None)
     cfg = FlowTrainConfig(prior_panels=150, width=32, depth=2, cond_hidden=16, epochs=4, cases_per_step=4,
-                          points_per_case=128, pool_points=1000, eval_every=2, nearest_wall_features=False)
+                          points_per_case=128, pool_points=1000, eval_every=2, nearest_wall_features=False,
+                          drag_gp_suction_peak=True)
     metrics = train_flow(names[:9], names[9:], tmp_path / "shape" / "model.pt", cfg, tmp_path / "flow", cache_dir,
                          device=CPU, log=lambda _: None)
     assert (tmp_path / "flow" / "drag_gp.npz").exists() and np.isfinite(metrics["val_gp_cdp_rmse"])
@@ -106,6 +107,32 @@ def test_gp_linear_mean_extrapolates_a_trend(tmp_path: Path) -> None:
     again = DragGP.load(tmp_path / "gp.npz")
     np.testing.assert_allclose(again.predict(far), gp.predict(far))
     assert again.kernel == "matern52"
+
+
+def test_log_drag_gp_round_trip(tmp_path: Path) -> None:
+    from foilprint.drag_gp import DragGP, fit_drag_gp
+
+    rng = np.random.default_rng(2)
+    x = rng.uniform(-1, 1, size=(60, 2))
+    y = np.exp(x[:, 0] - 2 * x[:, 1])
+    gp = fit_drag_gp(x[:50], y[:50], log_target=True)
+    np.testing.assert_allclose(gp.predict(x[50:]), y[50:], rtol=0.02)
+    gp.save(tmp_path / "gp.npz")
+    np.testing.assert_allclose(DragGP.load(tmp_path / "gp.npz").predict(x), gp.predict(x))
+    with pytest.raises(ValueError, match="positive"):
+        fit_drag_gp(x, -y, log_target=True)
+
+
+def test_drag_gp_inputs_add_the_suction_peak_only_when_asked() -> None:
+    from foilprint.flow_data import panel_solution
+    from foilprint.train_flow import drag_gp_inputs
+
+    names = _synthetic_names(3, seed=5)
+    cond = np.ones((3, 4), dtype=np.float32)
+    sols = [panel_solution(n, 50) for n in names]
+    assert drag_gp_inputs(cond, sols, FlowTrainConfig()) is cond
+    x = drag_gp_inputs(cond, sols, FlowTrainConfig(drag_gp_suction_peak=True))
+    np.testing.assert_allclose(x[:, 4], [np.log1p(-s.cp.min()) for s in sols])
 
 
 def test_drag_gp_round_trip(tmp_path: Path) -> None:

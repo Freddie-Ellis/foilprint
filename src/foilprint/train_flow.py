@@ -44,7 +44,7 @@ import numpy as np
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import drag_gp, geometry, paths, splits, wall_forces
+from . import drag_gp, geometry, panel, paths, splits, wall_forces
 from .flow_data import (
     FEATURE_NAMES,
     NEAREST_WALL_FEATURES,
@@ -55,6 +55,7 @@ from .flow_data import (
     build_wall_fields_cache,
     cache_path,
     load_case,
+    panel_solution,
 )
 from .models.autoencoder import MultiTaskShapeAE
 from .models.flow import FiLMFlowNet
@@ -141,6 +142,10 @@ class FlowTrainConfig(BaseModel):
     # training airfoils, save it beside the model, and also score predictions whose wall Cp is moved to match it.
     # Fold 0: 87.7 -> 91.0 (Cd R^2 0.751 -> 0.981). Now mostly a safeguard (history.md, section 20).
     drag_projection: bool = True
+    # Drag GP options, off in the submitted `full` model. On the `scarce` folds they took the GP's mean Cd_p R^2 from
+    # 0.79 to 0.86, and the mean FluidsBench score from 88.99 to 90.17 (history.md, section 24).
+    drag_gp_log: bool = False  # model log(Cd_p)
+    drag_gp_suction_peak: bool = False  # add the panel method's suction peak to the GP's inputs
     # Inputs left out of the network, by name in FEATURE_NAMES (e.g. WALL_ONLY_FEATURES). Dropping the wall-only
     # inputs scored 81.3 vs 87.7 on fold 0 (one seed each), so none are dropped by default.
     drop_features: list[str] = Field(default_factory=list)
@@ -217,6 +222,17 @@ def conditions(names: list[str], z: np.ndarray) -> np.ndarray:
     cases = [parse_case_name(n) for n in names]
     extra = np.array([[c.aoa_deg, math.log10(c.reynolds)] for c in cases], dtype=np.float32)
     return np.hstack([z.astype(np.float32), extra])
+
+
+def drag_gp_inputs(cond: np.ndarray, sols: Iterable[panel.PanelSolution], cfg: FlowTrainConfig) -> np.ndarray:
+    """The drag GP's inputs: the condition vectors, plus log(1 - lowest panel Cp) with ``drag_gp_suction_peak``.
+
+    ``sols`` holds each case's panel solution, in the order of ``cond``; it is read only when needed.
+    """
+    if not cfg.drag_gp_suction_peak:
+        return cond
+    peak = np.array([[math.log1p(-float(sol.cp.min()))] for sol in sols])
+    return np.hstack([cond, peak])
 
 
 # ----------------------------------------------------------- point pools
@@ -657,6 +673,9 @@ def train_flow(
         prior_metrics = mean_metrics([field_metrics(prior_prediction(c, cfg.prior), c) for c in val_cases], "prior_")
         log(f"  {cfg.prior} prior alone: " + ", ".join(f"{k} {v:.4f}" for k, v in prior_metrics.items()))
 
+    def gp_inputs(names: list[str], cond: np.ndarray) -> np.ndarray:
+        return drag_gp_inputs(cond, (panel_solution(n, cfg.prior_panels) for n in names), cfg)
+
     def predict_validation() -> dict[str, np.ndarray]:
         return {c.name: predict_case(model, c, cond_val[j], norm, cfg.wall_scale, cfg.prior, device, columns=columns)
                 for j, c in enumerate(val_cases)}
@@ -722,12 +741,12 @@ def train_flow(
     final.update(prior_metrics)
     gp: drag_gp.DragGP | None = None
     if cfg.drag_projection:
-        gp = drag_gp.fit_drag_gp(cond_train, np.asarray(cdp_train))
+        gp = drag_gp.fit_drag_gp(gp_inputs(train_names, cond_train), np.asarray(cdp_train), log_target=cfg.drag_gp_log)
         gp.save(out_dir / "drag_gp.npz")
         log(f"  drag GP fitted on {len(cdp_train)} training cases (noise std {gp.noise_std:.2e})")
         if val_cases:
             true = np.array([pressure_forces(c, wall_forces.load_weights(cache_dir, c.name))[0] for c in val_cases])
-            pred = gp.predict(cond_val)
+            pred = gp.predict(gp_inputs(val_names or [], cond_val))
             final["val_gp_cdp_r2"] = float(1 - ((pred - true) ** 2).sum() / ((true - true.mean()) ** 2).sum())
             final["val_gp_cdp_rmse"] = float(np.sqrt(((pred - true) ** 2).mean()))
             log(f"  drag GP on validation: Cd_p R2 {final['val_gp_cdp_r2']:.3f}, rms {final['val_gp_cdp_rmse']:.2e}")
@@ -738,8 +757,9 @@ def train_flow(
         final.update({f"bench_{k}": v for k, v in bench.items()})
         log(f"  FluidsBench overall score (validation): {bench['overall_score']:.1f}")
         if gp is not None:
+            gp_val = gp_inputs(val_names or [], cond_val)
             projected = {c.name: drag_projected(preds[c.name], c, wall_forces.load_weights(cache_dir, c.name),
-                                                float(gp.predict(cond_val[j:j + 1])[0]))
+                                                float(gp.predict(gp_val[j:j + 1])[0]))
                          for j, c in enumerate(val_cases)}
             bench_p = benchmark_validation(projected, dataset_root, cfg.split, cache_dir, log,
                                            out_dir / "val_cases_proj.csv")

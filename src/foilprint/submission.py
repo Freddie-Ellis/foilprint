@@ -1,7 +1,7 @@
 """Write the FluidsBench entry files that go with the test predictions.
 
-Run after ``final_training`` and ``predict_test``, with the sacct record saved from Iridis (see
-``compute_accounting``). Fill in the settings block, then:
+Run after ``final_training``, ``refit_drag`` (``scarce`` only) and ``predict_test``, whose ``SPLIT`` setting this uses.
+``full`` also needs the sacct record saved from Iridis (see ``compute_accounting``). Fill in the settings block, then:
 
     python -m foilprint.submission
 
@@ -12,7 +12,7 @@ Into ``ENTRY_DIR`` (``predict_test``'s output folder, next to ``predictions/``) 
 * ``discretization-cases.jsonl``: the point counts of every test case, in the official order.
 
 The training compute is that of the submitted model: its shape encoder and flow network, timed by ``final_training``. The
-cross-validation, data preparation and unused CPU refit on Iridis are stated in the notes, not added to it.
+cross-validation, data preparation and (for ``full``) unused CPU refit are stated in the notes, not added to it.
 
 Counts, digests, timings and compute are read from the artefacts themselves, not typed in. ``scripts/airfrans.py
 package`` (Linux) runs FluidsBench's full contributor validation on them; ``tests/test_submission.py`` checks the same
@@ -36,16 +36,20 @@ from .compute_accounting import StageCompute, read_jobs, stage_compute
 from .flow_data import BASE_FEATURE_NAMES, NEAREST_WALL_FEATURES
 from .final_training import ENCODER_STAGE, FLOW_STAGE, TIMING_FILE
 from .flow_sweep import SweepConfig, load_sweep
+from .predict_test import OUT_DIR, SPLIT
+from .refit_drag import RECORD_FILE
 from .train_flow import FlowTrainConfig, load_encoder
 from .train_shape import ShapeTrainConfig
 
 Json = dict[str, Any]
 
 # ------------------------------------------------------------ settings
-SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_full.toml"
-ENTRY_DIR: Path = paths.RUNS_DIR / "submission" / "full-sweep2"
-SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"
-SUBMISSION_ID: str = "foilprint-full-v1"
+SWEEP_CONFIG: Path = paths.REPO / "configs" / f"flow_sweep_{SPLIT}.toml"
+ENTRY_DIR: Path = OUT_DIR
+SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"  # read for ``full`` only
+# Scores of the drag GP options on the `scarce` folds (docs/history.md, section 24); read for ``scarce`` only.
+DRAG_OPTION_SCORES: Path = paths.REPO / "results" / "scarce-drag-options"
+SUBMISSION_ID: str = f"foilprint-{SPLIT}-v1"
 MODEL_NAME: str = "foilprint (shape encoder + panel prior + FiLM MLP)"  # the leaderboard shows this
 SUBMITTER_NAME: str | None = "Freddie Ellis"
 INSTITUTION: str | None = "pinnit"
@@ -63,12 +67,29 @@ FORCE_SUPPORT = "airfoil-force-coefficients-native"
 OUTPUT_ID, CURVE_INPUT_ID, DOMAIN_INPUT_ID = "native-domain-velocity-pressure", "airfoil-geometry", "domain-points"
 OUTLINE_ENTITY, CURVE_ENTITY, DOMAIN_ENTITY = "outline_points", "airfoil_curve_points", "domain_points"
 
-RECORD_NOTE: str = (
+ROLES_NOTE: str = (
     "The submitter led the project, chose the methods and experiments, ran the training and the official evaluation, "
     "and is responsible for the result. AI assistance: Anthropic's Claude (Claude Code) wrote the code and drafted the "
     "documentation, with input on the method and analysis. "
-    "Test cases were not used for training, normalisation, model selection or early stopping; every design choice"
-    " was made on validation folds of the 800 official training cases."
+)
+DATA_USE_NOTES: dict[str, str] = {
+    "full": (
+        "Test cases were not used for training, normalisation, model selection or early stopping; every design choice"
+        " was made on validation folds of the 800 official training cases."
+    ),
+    "scarce": (
+        "Test cases were not used for training, normalisation, model selection or early stopping. Every weight and "
+        "statistic of this model comes from the 200 official training cases of the scarce split. Its network design and "
+        "settings were chosen earlier, for our entry on the full split, on validation folds of that split's 800 "
+        "official training cases; 600 of those are not scarce training cases, and none is a test case. The training "
+        "length and the drag model were chosen on validation folds of the 200 scarce training cases."
+    ),
+}
+# Where the `scarce` drag GP's two options came from, as named on the leaderboard.
+DRAG_CREDIT: str = (
+    "Modelling the logarithm of drag was adopted from published scarce entries: Stochos DIM-GP, Simullus-AeroPhys, "
+    "Potential-flow Transolver ensemble + GP drag correction, and Panel-prior FiLM MLP ensemble (5 members) with drag "
+    "correction. The first and last of these also use the panel method's lowest Cp as an input."
 )
 
 
@@ -81,6 +102,7 @@ class Model:
     train_cases: list[str]
     parameters: dict[str, int]  # component id -> count
     checkpoints: Json  # checkpoints.json
+    drag_refit: Json | None  # refit_drag's record, when the drag GP was refitted after training
 
 
 def load_model(checkpoints: Json) -> Model:
@@ -91,7 +113,9 @@ def load_model(checkpoints: Json) -> Model:
     encoder, shape = load_encoder(Path(checkpoints["shape_encoder"]["path"]), torch.device("cpu"))
     gp = drag_gp.DragGP.load(Path(checkpoints["drag_gp"]["path"]))
     in_encoder = sum(p.numel() for p in encoder.encoder.parameters())
+    refit_record = Path(checkpoints["flow_model"]["path"]).parent / RECORD_FILE
     return Model(
+        drag_refit=json.loads(refit_record.read_text(encoding="utf-8")) if refit_record.exists() else None,
         flow_cfg=FlowTrainConfig.from_saved(flow["config"]), shape_cfg=ShapeTrainConfig(**shape["config"]),
         train_cases=flow["train_cases"], checkpoints=checkpoints,
         parameters={
@@ -111,6 +135,13 @@ def architecture(m: Model) -> Json:
     total = sum(n.values())
     outline = 2 * s.n_per_side
     latent = [ENCODER, FLOW, GP]
+    gp_options = ""
+    if f.drag_gp_log:
+        gp_options += "It models the logarithm of pressure drag. "
+    if f.drag_gp_suction_peak:
+        gp_options += "The panel method's suction peak is one of its inputs. "
+    if gp_options:
+        gp_options += DRAG_CREDIT + " "
 
     def component(cid: str, family: str, role: str, description: str) -> Json:
         return {"id": cid, "family": family, "role": role, "description": description, "parameter_count": n[cid]}
@@ -152,7 +183,8 @@ def architecture(m: Model) -> Json:
                       "lift and drag from the latent, so that it carries aerodynamic information. The NACA head's "
                       f"5 digit reflex output had loss weight {s.weights['reflex']:g}."),
             component(GP, "Exact Gaussian process", "Predicts pressure drag for the drag projection.",
-                      "Squared exponential kernel with one length scale per input. The count is its fitted "
+                      "Squared exponential kernel with one length scale per input. " + gp_options +
+                      "The count is its fitted "
                       "hyperparameters (length scales, amplitude, noise). It also stores its training inputs and "
                       f"one weight for each of the {len(m.train_cases)} training cases, which are not counted."),
         ],
@@ -163,7 +195,7 @@ def architecture(m: Model) -> Json:
             setting("prior_panels_per_side", [FLOW], f.prior_panels, "Panels per airfoil side in the panel method."),
             setting("wall_fraction", [FLOW], f.wall_fraction,
                     "Share of each training sample drawn from wall and near wall points; chosen by 5 fold "
-                    "cross validation."),
+                    "cross validation" + ("." if f.split == "full" else " on the full split's training cases.")),
             setting("wall_weight", [FLOW], f.wall_weight, "Loss weight on wall and near wall points."),
         ],
         "input_features": [
@@ -171,6 +203,8 @@ def architecture(m: Model) -> Json:
                     f"x, y of {outline} outline points generated from the NACA parameters in the case name."),
             feature("shape_latent", [FLOW, GP], "case", s.latent, "The shape encoder's output."),
             feature("flow_condition", [FLOW, GP], "case", 2, "Angle of attack (degrees) and log10 Reynolds number."),
+            *([feature("panel_suction_peak", [GP], "case", 1, "log(1 - Cp) at the panel method's lowest wall Cp.")]
+              if f.drag_gp_suction_peak else []),
             feature("mesh_and_prior", [FLOW], "domain", len(BASE_FEATURE_NAMES),
                     "Position, wall distance and its log, wall normal and on wall flag (wall points only), prior "
                     "velocity and Cp, estimated log10 y+, and boundary layer fraction."),
@@ -234,7 +268,23 @@ def separate_compute_note(sweep: SweepConfig, compute: dict[str, StageCompute]) 
     )
 
 
-def training_stages(m: Model, sweep: SweepConfig, compute: dict[str, StageCompute], training: Json) -> list[Json]:
+def scarce_compute_note(sweep: SweepConfig, scores_dir: Path) -> str:
+    """The `scarce` work that is not in the training totals, and how the drag GP's options were chosen."""
+    hours = sum(json.loads((sweep.out_dir / c.name / f"fold{i}" / "metrics.json").read_text(encoding="utf-8"))["time_s"]
+                for c in sweep.candidates for i in sweep.folds) / 3600
+    folds = [json.loads((scores_dir / f"fold{i}.json").read_text(encoding="utf-8"))["scores"] for i in sweep.folds]
+    before, after = (statistics.mean(s[key]["overall_score"] for s in folds) for key in ("submitted", "log+peak"))
+    return (
+        f"Done separately and not included: {sweep.k} fold cross validation of {len(sweep.candidates)} training lengths "
+        f"({len(sweep.tasks())} runs, {hours:.1f} GPU hours of network training on Tesla T4), which chose the length used "
+        "here; and data preparation on a laptop, not timed, whose cached physics priors and point features this "
+        "training reads. The drag model's options were then compared on the same folds: the mean FluidsBench validation "
+        f"score was {before:.2f} with the drag model of our full split entry and {after:.2f} with the one used here. The "
+        "development of the design for the full split is described in that entry and not included either."
+    )
+
+
+def training_stages(m: Model, sweep: SweepConfig, separate_note: str, training: Json) -> list[Json]:
     f, s = m.flow_cfg, m.shape_cfg
     w = s.weights
     n_cases = len(m.train_cases)
@@ -288,7 +338,10 @@ def training_stages(m: Model, sweep: SweepConfig, compute: dict[str, StageComput
                 "the data and the drag GP fit, with the GPU idle. "
                 + ("The run was interrupted and resumed from its last checkpoint; work after that checkpoint is not "
                    "counted. " if flow["resumed"] else "")
-                + separate_compute_note(sweep, compute)),
+                + (f"That drag GP was then replaced by the one used here, fitted in {m.drag_refit['wall_seconds']:.0f} s "
+                   f"on a laptop CPU ({m.drag_refit['hardware']['cpu_model']}), which is not counted. "
+                   if m.drag_refit else "")
+                + separate_note),
         },
     ]
 
@@ -325,7 +378,7 @@ def inference_compute(timing: Json) -> Json:
     }
 
 
-def methodology(m: Model, sweep: SweepConfig, compute: dict[str, StageCompute], training: Json, timing: Json) -> Json:
+def methodology(m: Model, sweep: SweepConfig, separate_note: str, training: Json, timing: Json) -> Json:
     f = m.flow_cfg
     roles: dict[str, tuple[list[str], str]] = {
         "flow_model": ([FLOW], "Flow network weights and normalisation statistics."),
@@ -335,7 +388,7 @@ def methodology(m: Model, sweep: SweepConfig, compute: dict[str, StageCompute], 
     return {
         "format": "fluidsbench-method-v1",
         "record_kind": "submitter_reported",
-        "record_note": RECORD_NOTE,
+        "record_note": ROLES_NOTE + DATA_USE_NOTES[f.split],
         "architecture": architecture(m),
         "data_handling": {
             "normalization": "Inputs, targets and each case's condition are standardised with means and standard "
@@ -348,14 +401,15 @@ def methodology(m: Model, sweep: SweepConfig, compute: dict[str, StageCompute], 
                         f"point, and draws {f.points_per_case} of them per case at each step, {f.wall_fraction:.0%} "
                         "from the wall and near wall points. Prediction uses every native mesh point.",
         },
-        "training": {"stages": training_stages(m, sweep, compute, training)},
+        "training": {"stages": training_stages(m, sweep, separate_note, training)},
         "checkpoints": [
             {"id": cid.replace("_", "-"), "component_ids": components, "sha256": m.checkpoints[cid]["sha256"],
              "digest_scope": "raw_loaded_file", "bytes_description": "Raw bytes of the file loaded for prediction.",
              "role": role,
              "selection_rule": "Maximum marginal likelihood fit on the official training cases." if cid == "drag_gp"
                                else "Last epoch of the fixed training budget; settings chosen by 5 fold "
-                                    "cross validation on the official training cases."}
+                                    "cross validation on the official training cases"
+                                    + ("." if f.split == "full" else " (see the record note).")}
             for cid, (components, role) in roles.items()
         ],
         "inference_compute": inference_compute(timing),
@@ -482,6 +536,7 @@ def run_submission(
     entry_dir: Path = ENTRY_DIR, sweep_config: Path = SWEEP_CONFIG, sacct_file: Path = SACCT_FILE,
     submission_id: str = SUBMISSION_ID, submitter: str | None = SUBMITTER_NAME, institution: str | None = INSTITUTION,
     result_license: str | None = RESULT_LICENSE, cache_dir: Path = paths.CACHE_DIR, log: splits.Log = print,
+    scores_dir: Path = DRAG_OPTION_SCORES,
 ) -> Json:
     """Write the three entry files and return the package config."""
     undecided = [label for label, value in (("SUBMITTER_NAME", submitter), ("INSTITUTION", institution),
@@ -498,8 +553,15 @@ def run_submission(
     training: Json = json.loads((model_dir / TIMING_FILE).read_text(encoding="utf-8"))
     split = m.flow_cfg.split
     sweep = load_sweep(sweep_config)
-    jobs = read_jobs(sacct_file)
-    compute = {name: stage_compute(jobs, name) for name in ("fp_prepare", "fp_flow", "fp_refit")}
+    if sweep.split != split:
+        raise ValueError(f"{sweep_config.name} is for {sweep.split}, but the predictions are for {split}")
+    compute: dict[str, StageCompute] = {}
+    if split == "full":
+        jobs = read_jobs(sacct_file)
+        compute = {name: stage_compute(jobs, name) for name in ("fp_prepare", "fp_flow", "fp_refit")}
+        separate_note = separate_compute_note(sweep, compute)
+    else:
+        separate_note = scarce_compute_note(sweep, scores_dir)
 
     names = splits.evaluation_cases(split)
     counts = test_case_counts(entry_dir / "predictions", names)
@@ -513,7 +575,7 @@ def run_submission(
             "model_types": ["Coordinate network", "MLP", "Physics-guided", "Autoencoder", "Gaussian process"],
             "training_regime": "from_scratch", "target_data_used": "official_train",
             "external_pretraining": False, "pretraining_data": [],
-            "methodology": methodology(m, sweep, compute, training, timing),
+            "methodology": methodology(m, sweep, separate_note, training, timing),
             "submitter_name": submitter, "institution": institution, "paper_url": PAPER_URL,
         },
         "reproducibility": {"contract_version": "open-reproducibility-3.0", "access": "public",

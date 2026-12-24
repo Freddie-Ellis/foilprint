@@ -23,12 +23,15 @@ uses the projection only if it raised that mean. This was fixed before any `scar
 3. **Create > New Notebook**, then **File > Import Notebook** and choose `kaggle/scarce_sweep.ipynb`.
 4. Add the dataset as input, set the accelerator to **GPU T4 x2** and turn the internet on.
 5. **Save Version > Save & Run All**. It checks the scoring first, so a setup problem shows within minutes.
-   TODO: total time; the first run will settle it. No fold starts after 7.5 h, to leave room for the final model
-   within Kaggle's 12 h limit.
+   The first run took 5.9 h for the folds and 0.9 h for the final model. No fold starts after 7.5 h, to leave room for
+   the final model within Kaggle's 12 h limit.
 6. Download `foilprint-scarce-results.zip` from the version's output and unpack it into `runs/`.
 
-TODO: `predict_test` and `submission` still have the `full` paths and wording in their settings; adapt them once this
-run is back.
+7. Run `python -m foilprint.refit_drag`. It copies the final model to `final-gpu-drag/` and refits only its drag GP, with
+   log drag and the suction peak (history.md, section 24). On the laptop's CPU it took 69 s.
+8. With `SPLIT = "scarce"` in `predict_test`, run `python -m foilprint.predict_test`, then
+   `python -m foilprint.submission`.
+9. Validate and score in WSL with `wsl/score.sh <step> scarce`.
 
 ## `full`: the final model
 
@@ -53,7 +56,7 @@ The CPU refit from Iridis (`final/`) isn't submitted.
    for the flow network (1.77 h of training, the rest data loading and the drag GP fit).
 6. When it's done, download `foilprint-final-gpu.zip` from the version's output and unpack it into
    `runs/flow/full-sweep2/`, which gives `runs/flow/full-sweep2/final-gpu/wall-share-0.1/`.
-7. Run `python -m foilprint.predict_test`, then `python -m foilprint.submission`.
+7. With `SPLIT = "full"` in `predict_test`, run `python -m foilprint.predict_test`, then `python -m foilprint.submission`.
 
 `training_timing.json` in that folder records each network's time and the hardware. A run restarted in the same
 folder resumes from its last checkpoint, but a new Kaggle version starts with an empty folder.

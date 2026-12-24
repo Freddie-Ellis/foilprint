@@ -57,6 +57,7 @@ from .train_flow import (
     FlowTrainConfig,
     benchmark_validation,
     conditions,
+    drag_gp_inputs,
     drag_projected,
     encode_with,
     load_encoder,
@@ -66,10 +67,15 @@ from .train_flow import (
 from .wall_forces import wall_force_weights_from_meshes
 
 # ------------------------------------------------------------ settings
-SWEEP_DIR: Path = paths.RUNS_DIR / "flow" / "full-sweep2"  # its selection.json names the refit candidate
+SPLIT: splits.SplitId = "scarce"  # the entry to predict; ``submission`` reads this too
+# Per split: the sweep whose selection.json names the final candidate, and the final model's folder in it. "final-gpu"
+# is final_training's model; "final-gpu-drag" is the same networks with refit_drag's GP.
+FINAL_MODELS: dict[str, tuple[str, str]] = {
+    "full": ("full-sweep2", "final-gpu"), "scarce": ("scarce-sweep1", "final-gpu-drag")}
+SWEEP_RUN, REFIT_FOLDER = FINAL_MODELS[SPLIT]
+SWEEP_DIR: Path = paths.RUNS_DIR / "flow" / SWEEP_RUN
 DATA_ROOT: Path = paths.DATASET_ROOT
-REFIT_FOLDER: str = "final-gpu"  # in SWEEP_DIR: final_training's GPU model ("final" is the CPU refit from Iridis)
-OUT_DIR: Path = paths.RUNS_DIR / "submission" / "full-sweep2"
+OUT_DIR: Path = paths.RUNS_DIR / "submission" / SWEEP_RUN
 # Timed repetitions over the whole split; the protocol reports the lower median. Predictions are written once.
 REPEATS: int = 1
 WARMUP_CASES: int = 1  # predicted before timing starts, then again inside the timed campaign
@@ -164,7 +170,7 @@ def predict_meshes(p: Predictor, name: str, mesh: Any, airfoil: Any) -> np.ndarr
     pred = predict_case(p.model, case, cond[0], p.norm, p.cfg.wall_scale, p.cfg.prior, p.device, columns=p.columns)
     if p.gp is not None:
         weights = wall_force_weights_from_meshes(name, mesh, airfoil)
-        pred = drag_projected(pred, case, weights, float(p.gp.predict(cond)[0]))
+        pred = drag_projected(pred, case, weights, float(p.gp.predict(drag_gp_inputs(cond, [sol], p.cfg))[0]))
     return pred[:, :3]
 
 
