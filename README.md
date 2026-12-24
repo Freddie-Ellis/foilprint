@@ -27,7 +27,7 @@ law of the wall), and a GP drag model fixes the integrated pressure drag.
 | Final training on one GPU (`python -m foilprint.final_training`) | done on a Kaggle T4: 1.90 h — see [docs/kaggle.md](docs/kaggle.md) |
 | `scarce` split: sweep and final model in one Kaggle session (`python -m foilprint.kaggle_sweep`) | done on 23 December 2026: 5-fold mean **90.17** with the refitted drag GP (`python -m foilprint.refit_drag`; [history](docs/history.md), section 24) |
 | Test predictions and submission files (`python -m foilprint.predict_test`, `python -m foilprint.submission`; `SPLIT` picks the entry) | both done: 200 cases each, 1.9 s (`full`) and 1.8 s (`scarce`) per case on the laptop (NVIDIA T500) |
-| Official FluidsBench evaluation (`wsl/score.sh`, once) | done 23 December 2026: **97.92** overall; submitted, [pull request](https://github.com/FluidsBench/fluidsbench-submission/pull/390) open. `scarce` done 24 December 2026: **96.00** overall ([history](docs/history.md), section 25); not submitted yet |
+| Official FluidsBench evaluation (`wsl/score.sh`, once) | done 23 December 2026: **97.92** overall; submitted, [pull request](https://github.com/FluidsBench/fluidsbench-submission/pull/390) open. `scarce` done 24 December 2026: **96.00** overall ([history](docs/history.md), section 25); submitted, [pull request](https://github.com/FluidsBench/fluidsbench-submission/pull/393) open |
 
 - [docs/methodology.md](docs/methodology.md): how the current model works, simply, start to finish.
 - [docs/history.md](docs/history.md): every iteration tried, its fold-0 score and what it taught us.
