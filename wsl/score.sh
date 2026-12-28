@@ -4,22 +4,24 @@
 #     wsl -d Ubuntu-24.04 bash /mnt/c/dev/foilprint/wsl/score.sh validate   # checks the predictions; no score
 #     wsl -d Ubuntu-24.04 bash /mnt/c/dev/foilprint/wsl/score.sh evaluate   # THE score: once, for the final model only
 #     wsl -d Ubuntu-24.04 bash /mnt/c/dev/foilprint/wsl/score.sh package    # builds and verifies the result folder
-# For the `scarce` entry, add `scarce` after the step (validate, evaluate, package); without it the entry is `full`.
+# For another entry, add `scarce` or `aoa_extrapolation` after the step (validate, evaluate, package); without it the
+# entry is `full`.
 # Each step can be repeated if it is interrupted; evaluate resumes the cases it has finished.
 
 set -euo pipefail
-step="${1:?usage: score.sh setup|validate|evaluate|package [full|scarce]}"
+step="${1:?usage: score.sh setup|validate|evaluate|package [full|scarce|aoa_extrapolation]}"
 split="${2:-full}"
 # As in predict_test.py (FINAL_MODELS). Each split has its own folders, so one never overwrites the other.
 case "${split}" in
     full) run="full-sweep2"; entry="my-entry"; work="work/foilprint" ;;
     scarce) run="scarce-sweep1"; entry="my-entry-scarce"; work="work/foilprint-scarce" ;;
+    aoa_extrapolation) run="aoa-final1"; entry="my-entry-aoa"; work="work/foilprint-aoa" ;;
     *) echo "unknown split: ${split}" >&2; exit 1 ;;
 esac
 foilprint="$(cd "$(dirname "$(realpath "$0")")/.." && pwd)"
 source_entry="${foilprint}/runs/submission/${run}"
 dataset="${foilprint}/data/raw/Dataset"
-submission_id="foilprint-${split}-v1"  # as in src/foilprint/submission.py
+submission_id="foilprint-${split//_/-}-v1"  # as in src/foilprint/submission.py
 tools="${HOME}/fluidsbench-submission"
 venv="${HOME}/fb-venv"
 

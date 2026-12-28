@@ -44,12 +44,22 @@ from .train_shape import ShapeTrainConfig
 Json = dict[str, Any]
 
 # ------------------------------------------------------------ settings
-SWEEP_CONFIG: Path = paths.REPO / "configs" / f"flow_sweep_{SPLIT}.toml"
+# The sweep file's name and the submission id's, per split.
+SHORT_NAMES: dict[str, tuple[str, str]] = {
+    "full": ("full", "full"), "scarce": ("scarce", "scarce"), "aoa_extrapolation": ("aoa_final", "aoa-extrapolation")}
+SWEEP_CONFIG: Path = paths.REPO / "configs" / f"flow_sweep_{SHORT_NAMES[SPLIT][0]}.toml"
 ENTRY_DIR: Path = OUT_DIR
 SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"  # read for ``full`` only
 # Scores of the drag GP options on the `scarce` folds (docs/history.md, section 24); read for ``scarce`` only.
 DRAG_OPTION_SCORES: Path = paths.REPO / "results" / "scarce-drag-options"
-SUBMISSION_ID: str = f"foilprint-{SPLIT}-v1"
+# The hold-out runs behind the `aoa_extrapolation` choices (docs/aoa-extrapolation-plan.md), as run folders: the baseline
+# on unseen angles, its control on seen angles, and mirrored airfoils on unseen angles. Read for that split only.
+AOA_RUNS: tuple[Path, Path, Path] = (
+    paths.RUNS_DIR / "flow" / "aoa-baseline1" / "short" / "fold0",
+    paths.RUNS_DIR / "flow" / "aoa-baseline1" / "short" / "fold1",
+    paths.RUNS_DIR / "flow" / "aoa-mirror1" / "short" / "fold0",
+)
+SUBMISSION_ID: str = f"foilprint-{SHORT_NAMES[SPLIT][1]}-v1"
 MODEL_NAME: str = "foilprint (shape encoder + panel prior + FiLM MLP)"  # the leaderboard shows this
 SUBMITTER_NAME: str | None = "Freddie Ellis"
 INSTITUTION: str | None = "pinnit"
@@ -85,13 +95,37 @@ DATA_USE_NOTES: dict[str, str] = {
         "logarithm of drag and the panel method's suction peak. That airfoil itself is still predicted poorly when held "
         "out. The training length and the drag model were chosen on validation folds of the 200 scarce training cases."
     ),
+    # {overlap} and {scarce_overlap} are counted from the official case lists (``data_use_note``).
+    "aoa_extrapolation": (
+        "Test cases of this split were not used for training, normalisation or early stopping: every weight and "
+        "statistic of this model comes from its 804 official training cases. The network and training length are the "
+        "same as in our full split entry, and the drag model the same as in our scarce entry. Those were chosen on "
+        "validation folds of the training cases of those splits, of which {overlap} (full) and {scarce_overlap} "
+        "(scarce) are test cases here, so the design is not independent of this test set. On this split's own training "
+        "cases, a model trained on 0 to 10 degrees and scored on the cases outside that range was used to keep the "
+        "drag correction and to reject mirrored airfoils as extra training data. That check contains no stalled airfoil."
+    ),
 }
-# Where the `scarce` drag GP's two options came from, as named on the leaderboard.
+# Whose training cases chose the network's settings: the end of each checkpoint's selection rule.
+SETTINGS_SOURCE: dict[str, str] = {
+    "full": ".", "scarce": " of the full split (network) and the scarce split (training length).",
+    "aoa_extrapolation": " of the full split.",
+}
+# Where the drag GP's two options came from, as named on the leaderboard.
 DRAG_CREDIT: str = (
     "Modelling the logarithm of drag was adopted from published scarce entries: Stochos DIM-GP, Simullus-AeroPhys, "
     "Potential-flow Transolver ensemble + GP drag correction, and Panel-prior FiLM MLP ensemble (5 members) with drag "
     "correction. The first and last of these also use the panel method's lowest Cp as an input."
 )
+
+
+def data_use_note(split: splits.SplitId, data_root: Path = paths.DATASET_ROOT) -> str:
+    """The split's ``DATA_USE_NOTES`` entry, with its overlap with the other splits' training cases counted."""
+    if split != "aoa_extrapolation":
+        return DATA_USE_NOTES[split]
+    test = splits.test_ids(split)
+    overlap, scarce = (len(test & set(splits.training_cases(data_root, s))) for s in ("full", "scarce"))
+    return DATA_USE_NOTES[split].format(overlap=overlap, scarce_overlap=scarce)
 
 
 @dataclass
@@ -285,6 +319,22 @@ def scarce_compute_note(sweep: SweepConfig, scores_dir: Path) -> str:
     )
 
 
+def aoa_compute_note(runs: tuple[Path, Path, Path]) -> str:
+    """The `aoa_extrapolation` work that is not in the training totals, and what it decided."""
+    unseen, seen, mirrored = (json.loads((r / "metrics.json").read_text(encoding="utf-8")) for r in runs)
+    hours = sum(r["time_s"] for r in (unseen, seen, mirrored)) / 3600
+    key = "bench_proj_overall_score"
+    return (
+        f"Done separately and not included: {len(runs)} short development runs ({hours:.1f} GPU hours of network training on a "
+        "laptop NVIDIA T500) on this split's training cases, and data preparation on the laptop, not timed, whose "
+        "cached physics priors and point features this training reads. Trained on 0 to 10 degrees and scored on the "
+        f"training cases outside that range, the FluidsBench score was {unseen['bench_overall_score']:.2f} without the "
+        f"drag correction, {unseen[key]:.2f} with it, and {mirrored[key]:.2f} with mirrored airfoils added. The same "
+        f"training on cases from all angles scored {seen[key]:.2f} on held out cases. The development of the design for "
+        "the full and scarce splits is described in those entries and not included either."
+    )
+
+
 def training_stages(m: Model, sweep: SweepConfig, separate_note: str, training: Json) -> list[Json]:
     f, s = m.flow_cfg, m.shape_cfg
     w = s.weights
@@ -315,8 +365,9 @@ def training_stages(m: Model, sweep: SweepConfig, separate_note: str, training: 
         },
         {
             "id": "flow-network", "status": "performed_by_submitter", "component_ids": [FLOW, GP],
-            "description": f"The flow network trained once on all {n_cases} official training cases, with the setting "
-                           "chosen by cross validation. The drag Gaussian process is then fitted on the same cases "
+            "description": f"The flow network trained once on all {n_cases} official training cases, with "
+                           + ("the settings of our full split entry" if f.split == "aoa_extrapolation"
+                              else "the setting chosen by cross validation") + ". The drag Gaussian process is then fitted on the same cases "
                            "by maximum marginal likelihood (L-BFGS), on the CPU.",
             "procedure": {
                 "kind": "gradient_based",
@@ -389,7 +440,7 @@ def methodology(m: Model, sweep: SweepConfig, separate_note: str, training: Json
     return {
         "format": "fluidsbench-method-v1",
         "record_kind": "submitter_reported",
-        "record_note": ROLES_NOTE + DATA_USE_NOTES[f.split],
+        "record_note": ROLES_NOTE + data_use_note(f.split),
         "architecture": architecture(m),
         "data_handling": {
             "normalization": "Inputs, targets and each case's condition are standardised with means and standard "
@@ -410,8 +461,7 @@ def methodology(m: Model, sweep: SweepConfig, separate_note: str, training: Json
              "selection_rule": "Maximum marginal likelihood fit on the official training cases." if cid == "drag_gp"
                                else "Last epoch of the fixed training budget; settings chosen by 5 fold "
                                     "cross validation on the official training cases"
-                                    + ("." if f.split == "full" else " of the full split (network) and the scarce "
-                                       "split (training length).")}
+                                    + SETTINGS_SOURCE[f.split]}
             for cid, (components, role) in roles.items()
         ],
         "inference_compute": inference_compute(timing),
@@ -538,7 +588,7 @@ def run_submission(
     entry_dir: Path = ENTRY_DIR, sweep_config: Path = SWEEP_CONFIG, sacct_file: Path = SACCT_FILE,
     submission_id: str = SUBMISSION_ID, submitter: str | None = SUBMITTER_NAME, institution: str | None = INSTITUTION,
     result_license: str | None = RESULT_LICENSE, cache_dir: Path = paths.CACHE_DIR, log: splits.Log = print,
-    scores_dir: Path = DRAG_OPTION_SCORES,
+    scores_dir: Path = DRAG_OPTION_SCORES, aoa_runs: tuple[Path, Path, Path] = AOA_RUNS,
 ) -> Json:
     """Write the three entry files and return the package config."""
     undecided = [label for label, value in (("SUBMITTER_NAME", submitter), ("INSTITUTION", institution),
@@ -562,8 +612,10 @@ def run_submission(
         jobs = read_jobs(sacct_file)
         compute = {name: stage_compute(jobs, name) for name in ("fp_prepare", "fp_flow", "fp_refit")}
         separate_note = separate_compute_note(sweep, compute)
-    else:
+    elif split == "scarce":
         separate_note = scarce_compute_note(sweep, scores_dir)
+    else:
+        separate_note = aoa_compute_note(aoa_runs)
 
     names = splits.evaluation_cases(split)
     counts = test_case_counts(entry_dir / "predictions", names)

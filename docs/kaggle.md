@@ -1,11 +1,12 @@
 # Training on Kaggle GPUs
 
-Two notebooks, each with its own upload made by `foilprint.kaggle_bundle` (settings at the top of that file):
+Three notebooks, each with its own upload made by `foilprint.kaggle_bundle` (settings at the top of that file):
 
 | Notebook | Split | What it runs | `SWEEP_CONFIG`, `WITH_FOLDS` |
 |---|---|---|---|
 | `kaggle/scarce_sweep.ipynb` | `scarce` | 5-fold sweep, then the final model | `flow_sweep_scarce.toml`, `True` |
 | `kaggle/final_training.ipynb` | `full` | the final model only | `flow_sweep_full.toml`, `False` |
+| `kaggle/aoa_final.ipynb` | `aoa_extrapolation` | the final model only | `flow_sweep_aoa_final.toml`, `False` |
 
 **You need:** a Kaggle account with a verified phone number (Kaggle asks for it before allowing GPUs and internet).
 
@@ -32,6 +33,16 @@ uses the projection only if it raised that mean. This was fixed before any `scar
 8. With `SPLIT = "scarce"` in `predict_test`, run `python -m foilprint.predict_test`, then
    `python -m foilprint.submission`.
 9. Validate and score in WSL with `wsl/score.sh <step> scarce`.
+
+## `aoa_extrapolation`: the final model
+
+Same steps as `full` below, with `kaggle/aoa_final.ipynb` and `results/kaggle/foilprint-aoa-final.zip` (8.2 GB). The
+result, `foilprint-aoa-final-gpu.zip`, unpacks into `runs/flow/aoa-final1/`. `full` took 1.9 h for almost as many steps.
+What was chosen and why: [the plan](aoa-extrapolation-plan.md).
+
+Then, with `SPLIT = "aoa_extrapolation"` in `predict_test`, run `python -m foilprint.predict_test`, then
+`python -m foilprint.submission`. In WSL, run `wsl/score.sh <step> aoa_extrapolation` for `validate`, `evaluate` (once)
+and `package`.
 
 ## `full`: the final model
 

@@ -1,0 +1,25 @@
+# The final model for the AirfRANS `aoa_extrapolation` split: one training on all 804 official training cases, on
+# Kaggle (kaggle/aoa_final.ipynb, docs/kaggle.md). Results: runs/flow/aoa-final1/final-gpu/steps-63k/.
+#
+# There are no folds here. The network settings and the 625 epochs are the ones submitted for `full`; the drag GP options
+# are the ones submitted for `scarce`, checked on this split's hold-out. Mirrored airfoils did not help there
+# (flow_sweep_aoa_mirror.toml), so they are left out. Reasons and scores: docs/aoa-extrapolation-plan.md.
+
+split = "aoa_extrapolation"
+run_name = "aoa-final1"
+shape_run = "aoa-baseline1"
+fold_scheme = "aoa_ends"
+k = 2
+folds = [0]
+
+[base]
+points_per_case = 8192
+pool_points = 131072
+wall_fraction = 0.1
+eval_every = 125
+drag_gp_log = true
+drag_gp_suction_peak = true
+
+[[candidates]]
+name = "steps-63k"       # 101 steps per epoch
+settings = { epochs = 625 }

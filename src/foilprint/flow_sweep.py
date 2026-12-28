@@ -64,6 +64,8 @@ class SweepConfig(BaseModel):
     run_name: str  # results go to runs/flow/<run_name>/<candidate>/fold<i>
     shape_run: str  # runs/shape_ae/<shape_run>; built by `prepare` if missing
     k: int = 5
+    fold_scheme: splits.FoldScheme = "random"
+    final_model: bool = True  # `kaggle_sweep`: train the chosen candidate on every training case afterwards
     folds: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4])
     base: dict[str, Any] = Field(default_factory=dict)  # FlowTrainConfig settings shared by all candidates
     shape_candidates: list[dict[str, Any]] = Field(default_factory=lambda: [{}])  # ShapeTrainConfig overrides
@@ -78,14 +80,22 @@ class SweepConfig(BaseModel):
             raise ValueError(f"candidate names must be unique: {names}")
         if any(not 0 <= f < self.k for f in self.folds):
             raise ValueError(f"folds must be in 0..{self.k - 1}")
+        if self.fold_scheme == "aoa_ends" and self.k != 2:
+            raise ValueError("the aoa_ends fold scheme needs k = 2")
         for c in self.candidates:
             self.flow_config(c)  # fails here, at load time, on any unknown or invalid setting
         for overrides in self.shape_candidates:
-            ShapeTrainConfig(**{"split": self.split, **overrides})
+            ShapeTrainConfig(**{"split": self.split, "fold_scheme": self.fold_scheme, **overrides})
         return self
 
     def flow_config(self, candidate: Candidate) -> FlowTrainConfig:
         return FlowTrainConfig(**{"split": self.split, **self.base, **candidate.settings})
+
+    def validation_cases(self, cases: list[str]) -> list[str]:
+        """The training cases that at least one fold is scored on."""
+        folds = splits.validation_folds(cases, self.k, ShapeTrainConfig().seed, self.fold_scheme)
+        scored = {name for i in self.folds for name in folds[i][1]}
+        return [name for name in cases if name in scored]
 
     @property
     def out_dir(self) -> Path:
@@ -114,6 +124,13 @@ def _workers() -> int:
 
 def prepare(sweep: SweepConfig, log: splits.Log = print) -> None:
     """Caches for every training case of the split, and the shape-encoder run."""
+    build_caches(sweep, log)
+    torch.set_num_threads(_workers())  # the cache workers ran one thread each (prepare.slurm)
+    train_shape_run(sweep, log)
+
+
+def build_caches(sweep: SweepConfig, log: splits.Log = print) -> None:
+    """The cached inputs and targets of every training case of the split."""
     cases = splits.training_cases(paths.DATASET_ROOT, sweep.split)
     log(f"{sweep.split}: {len(cases)} training cases; data in {paths.DATA_DIR}")
     build_training_cache(paths.DATASET_ROOT, cases, sweep.split, paths.CACHE_DIR, workers=_workers(), log=log)
@@ -126,8 +143,6 @@ def prepare(sweep: SweepConfig, log: splits.Log = print) -> None:
     if any(sweep.flow_config(c).drag_projection for c in sweep.candidates):
         build_wall_force_cache(paths.DATASET_ROOT, cases, paths.CACHE_DIR, workers=_workers(), log=log)
     cfd_loads(paths.DATASET_ROOT, cases, sweep.split, paths.CACHE_DIR / f"cfd_loads_{sweep.split}.json", log)
-    torch.set_num_threads(_workers())  # the cache workers ran one thread each (prepare.slurm)
-    train_shape_run(sweep, log)
 
 
 def train_shape_run(sweep: SweepConfig, log: splits.Log = print) -> None:
@@ -136,7 +151,8 @@ def train_shape_run(sweep: SweepConfig, log: splits.Log = print) -> None:
         log(f"shape run {sweep.shape_dir} already exists")
         return
     log(f"training the shape encoder ({sweep.k}-fold + refit) -> {sweep.shape_dir}")
-    run_shape_training(ShapeTrainConfig(split=sweep.split), sweep.shape_candidates, k=sweep.k, run_name=sweep.shape_run, log=log)
+    base = ShapeTrainConfig(split=sweep.split, fold_scheme=sweep.fold_scheme)
+    run_shape_training(base, sweep.shape_candidates, k=sweep.k, run_name=sweep.shape_run, log=log)
 
 
 def run_task(sweep: SweepConfig, task_id: int, log: splits.Log = print) -> dict[str, float] | None:
@@ -152,7 +168,7 @@ def run_task(sweep: SweepConfig, task_id: int, log: splits.Log = print) -> dict[
 
     cases = splits.training_cases(paths.DATASET_ROOT, sweep.split)
     shape_seed = int(json.loads((sweep.shape_dir / "final" / "config.json").read_text(encoding="utf-8"))["seed"])
-    train_names, val_names = splits.kfold(cases, sweep.k, shape_seed)[fold]
+    train_names, val_names = splits.validation_folds(cases, sweep.k, shape_seed, sweep.fold_scheme)[fold]
     encoder = shape_fold_encoder(sweep.shape_dir, fold, val_names)
     cfg = sweep.flow_config(candidate)
     log(f"task {task_id}: candidate {candidate.name} {candidate.settings}, fold {fold} -> {out_dir}")

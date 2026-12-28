@@ -101,6 +101,28 @@ class CaseArrays:
         return self.prior[:, :2] * self.bl_frac[:, None]
 
 
+# Signs that flip a case upside down: u, v, Cp (and nu_t); then ``NEAREST_WALL_FEATURES``. The tangential speed
+# changes sign because the outline is always traversed in the same order.
+MIRROR_TARGET: np.ndarray = np.array([1.0, -1.0, 1.0, 1.0], dtype=np.float32)
+MIRROR_WALL_FIELDS: np.ndarray = np.array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0], dtype=np.float32)
+
+
+def mirror_case(case: CaseArrays) -> CaseArrays:
+    """``case`` flipped upside down (y -> -y): the exact flow over the flipped airfoil at minus the angle of attack.
+
+    The name is kept, so anything read from it (angle, shape) still describes the original.
+    """
+    flip = MIRROR_TARGET[:2]
+    return replace(
+        case,
+        position=case.position * flip,
+        normals=case.normals * flip,
+        prior=case.prior * MIRROR_TARGET[:3],
+        target=None if case.target is None else case.target * MIRROR_TARGET,
+        wall_fields=None if case.wall_fields is None else case.wall_fields * MIRROR_WALL_FIELDS,
+    )
+
+
 def panel_solution(name: str, panels: int = PRIOR_PANELS_PER_SIDE) -> panel.PanelSolution:
     """The panel method's solution for a case's airfoil and angle of attack, with unit freestream speed."""
     case = parse_case_name(name)

@@ -1,0 +1,32 @@
+# Baseline on the AirfRANS `aoa_extrapolation` split (804 training cases), run on the laptop's GPU by
+# foilprint.kaggle_sweep with FOILPRINT_SWEEP=flow_sweep_aoa.toml.
+# Results: runs/flow/aoa-baseline1/. Plan: docs/aoa-extrapolation-plan.md.
+#
+# Two trainings of the `full` network on training cases only (`splits.aoa_end_folds`):
+#   fold 0, ends:    trained on 0 to 10 degrees (533 cases), scored on the 271 below and above that.
+#   fold 1, control: trained on 533 cases from the whole angle range, scored on 100 others.
+# The gap between them is what extrapolation costs; their mean is not meaningful.
+
+split = "aoa_extrapolation"
+run_name = "aoa-baseline1"
+shape_run = "aoa-baseline1"
+fold_scheme = "aoa_ends"
+k = 2
+folds = [0, 1]
+final_model = false      # only an estimate for now: nothing is trained for submission
+
+[base]
+points_per_case = 8192
+pool_points = 131072
+wall_fraction = 0.1
+eval_every = 75
+# Chosen on this split's training airfoils (docs/aoa-extrapolation-plan.md). Scores without the drag projection are
+# reported too.
+drag_gp_log = true
+drag_gp_suction_peak = true
+
+# 67 steps per epoch. Only a short pair, for a first look; compare the ends with the control.
+# TODO: add a longer candidate (746 epochs = the 50k steps used for `full`) if the short pair looks worth it.
+[[candidates]]
+name = "short"           # about 8k steps, as in the early `full` fold 0 tests
+settings = { epochs = 120, points_per_case = 4096, pool_points = 65536, eval_every = 20 }

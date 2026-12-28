@@ -15,8 +15,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
+from .naming import parse_case_name
+
 SplitId = Literal["full", "scarce", "aoa_extrapolation"]
+FoldScheme = Literal["random", "aoa_ends"]
 Log = Callable[[str], None]
+
+# `aoa_ends` hold-out: train between these angles [deg], validate outside. It reaches about 2.5 degrees past the training
+# angles at each end, as the official `aoa_extrapolation` test cases do.
+AOA_MIDDLE: tuple[float, float] = (0.0, 10.0)
+AOA_CONTROL_VAL: int = 100  # validation cases of the control fold
 
 # AirfRANS manifest task name for each FluidsBench split.
 TASKS: dict[str, str] = {"full": "full", "scarce": "scarce", "aoa_extrapolation": "aoa"}
@@ -95,6 +103,34 @@ def kfold(case_ids: list[str], k: int = 5, seed: int = 0) -> list[tuple[list[str
     random.Random(seed).shuffle(ids)
     folds = [ids[i::k] for i in range(k)]
     return [([c for j, f in enumerate(folds) if j != i for c in f], folds[i]) for i in range(k)]
+
+
+def aoa_end_folds(case_ids: list[str], seed: int = 0) -> list[tuple[list[str], list[str]]]:
+    """Two (train, validation) pairs that measure extrapolation in angle of attack.
+
+    Fold 0 trains on the angles in ``AOA_MIDDLE`` and validates on every case outside them. Fold 1 is its control: as
+    many training cases, drawn from all angles, validated on ``AOA_CONTROL_VAL`` others.
+    """
+    low, high = AOA_MIDDLE
+    ids = sorted(case_ids)
+    middle = [c for c in ids if low <= parse_case_name(c).aoa_deg <= high]
+    ends = sorted(set(ids) - set(middle))
+    if not middle or len(ends) < AOA_CONTROL_VAL:
+        raise ValueError(f"too few cases for the angle hold-out: {len(middle)} in the middle, {len(ends)} at the ends")
+    random.Random(seed).shuffle(ids)
+    control = ids[AOA_CONTROL_VAL:AOA_CONTROL_VAL + len(middle)]
+    return [(middle, ends), (control, ids[:AOA_CONTROL_VAL])]
+
+
+def validation_folds(
+    case_ids: list[str], k: int, seed: int, scheme: FoldScheme = "random"
+) -> list[tuple[list[str], list[str]]]:
+    """The (train, validation) pairs of a fold scheme."""
+    if scheme == "random":
+        return kfold(case_ids, k, seed)
+    if k != 2:
+        raise ValueError(f"the {scheme} scheme has 2 folds, not {k}")
+    return aoa_end_folds(case_ids, seed)
 
 
 def dev_split(case_ids: list[str], val_fraction: float = 0.1, seed: int = 0) -> tuple[list[str], list[str]]:

@@ -94,3 +94,26 @@ def test_select_and_refit_uses_every_case(tmp_path: Path) -> None:
     assert validated == set(cases)  # every airfoil is validated on exactly once
     final = torch.load(tmp_path / "final" / "model.pt", weights_only=False)
     assert sorted(final["train_cases"]) == sorted(cases) and final["val_cases"] == []
+
+
+def test_mirror_arrays_match_the_panel_method_on_the_flipped_airfoil() -> None:
+    from foilprint import geometry, panel
+    from foilprint.shape_targets import PANEL_ALPHAS_DEG
+    from foilprint.train_shape import build_arrays, mirror_arrays
+
+    names = _synthetic_names(3, seed=5)
+    arrays = build_arrays(names, TINY, {n: (0.5, 0.01) for n in names}, None)
+    flipped = mirror_arrays(arrays)
+    outline = geometry.encoder_input((4.0, 4.0, 12.0), 100)[None]
+    pts = geometry.mirror_encoder_input(outline).reshape(-1, 2).astype(np.float64)
+    closed = np.vstack([pts, pts[:1]])
+    expected = [panel.solve(closed, np.radians(a)).cl_kutta for a in PANEL_ALPHAS_DEG]
+    from foilprint.shape_targets import panel_lift_curve
+
+    one = mirror_arrays({**{k: v[:1] for k, v in arrays.items()}, "shape": outline,
+                         "panel_cl": panel_lift_curve((4.0, 4.0, 12.0))[None]})
+    np.testing.assert_allclose(one["panel_cl"][0], expected, atol=1e-3)
+    np.testing.assert_allclose(flipped["cond"][:, 0], -arrays["cond"][:, 0])
+    np.testing.assert_allclose(flipped["loads"], [[-0.5, 0.01]] * 3)
+    assert not flipped["naca_mask"].any()
+    np.testing.assert_array_equal(geometry.mirror_encoder_input(flipped["shape"]), arrays["shape"])

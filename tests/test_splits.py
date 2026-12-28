@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from foilprint import splits
+from foilprint.naming import parse_case_name
 
 DATA = Path(__file__).resolve().parents[1] / "data" / "raw" / "Dataset"
 needs_spec = pytest.mark.skipif(not splits.spec_root().exists(), reason="fluidsbench-submission not cloned")
@@ -65,3 +66,17 @@ def test_dev_split_is_deterministic() -> None:
     a = splits.dev_split(ids, 0.1, seed=3)
     assert a == splits.dev_split(list(reversed(ids)), 0.1, seed=3)
     assert len(a[1]) == 10 and not set(a[0]) & set(a[1])
+
+
+def test_aoa_end_folds_hold_out_both_ends_with_a_matched_control() -> None:
+    ids = [f"airFoil2D_SST_50.0_{i / 20 - 5:.3f}_2.0_4.0_12.0" for i in range(400)]  # -5 to 14.95 degrees
+    (middle, ends), (control, others) = splits.validation_folds(ids, 2, 0, "aoa_ends")
+    assert all(0 <= parse_case_name(c).aoa_deg <= 10 for c in middle)
+    assert not any(0 <= parse_case_name(c).aoa_deg <= 10 for c in ends)
+    assert sorted(middle + ends) == sorted(ids)
+    assert len(control) == len(middle) and len(others) == splits.AOA_CONTROL_VAL
+    assert not set(control) & set(others)
+    assert {c for c in control} & set(ends)  # the control sees the ends' angles
+    with pytest.raises(ValueError):
+        splits.validation_folds(ids, 5, 0, "aoa_ends")
+    assert splits.validation_folds(ids, 5, 3) == splits.kfold(ids, 5, 3)

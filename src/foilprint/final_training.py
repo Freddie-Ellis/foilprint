@@ -1,10 +1,10 @@
 """Train the submitted model on one GPU: the shape encoder, then the flow network, both on all training cases.
 
-Edit the settings block below, then run (on Kaggle, ``kaggle/final_training.ipynb`` does this):
+Edit the settings block below, then run (on Kaggle, ``kaggle/final_training.ipynb`` and ``kaggle/aoa_final.ipynb`` do this):
 
     python -m foilprint.final_training
 
-The settings are the ones the 5-fold sweep chose (``selection.json``), with the sweep's own seeds. Nothing is selected
+The settings are those of the candidate named in the sweep's ``selection.json``, with the sweep's own seeds. Nothing is selected
 here and no case is held out. Into ``OUT_DIR/<candidate>/`` it writes the files ``predict_test`` loads (``model.pt``,
 ``shape_encoder.pt``, ``drag_gp.npz``) and ``training_timing.json``: the time and hardware of each of the two stages,
 for the submission's compute record.
@@ -16,6 +16,7 @@ recorded time then covers both sessions, except work after the last checkpoint a
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -31,7 +32,8 @@ from .train_flow import CHECKPOINT_FILE, FlowTrainConfig, load_checkpoint, train
 from .train_shape import Loads, ShapeTrainConfig, train
 
 # ------------------------------------------------------------ settings
-SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_full.toml"
+# The notebooks name their sweep in FOILPRINT_SWEEP; the default is the `full` one.
+SWEEP_CONFIG: Path = paths.REPO / "configs" / os.environ.get("FOILPRINT_SWEEP", "flow_sweep_full.toml")
 OUT_FOLDER: str = "final-gpu"  # in the sweep's folder; "final" there is the CPU refit from Iridis
 DEVICE: str = "cuda"
 # ---------------------------------------------------------------------
@@ -93,7 +95,7 @@ def chosen_shape_config(sweep: SweepConfig) -> ShapeTrainConfig:
     """The encoder settings the sweep's shape run chose; the defaults when that run is not on this machine."""
     path = sweep.shape_dir / "final" / "config.json"
     if not path.exists():
-        return ShapeTrainConfig(split=sweep.split)
+        return ShapeTrainConfig(split=sweep.split, fold_scheme=sweep.fold_scheme)
     return ShapeTrainConfig.model_validate_json(path.read_text(encoding="utf-8"))
 
 

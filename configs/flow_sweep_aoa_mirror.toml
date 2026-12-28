@@ -1,0 +1,25 @@
+# The `aoa_extrapolation` baseline (flow_sweep_aoa.toml, fold 0 "ends") with every training airfoil also flipped upside
+# down, in the shape encoder and the flow model. Run by foilprint.kaggle_sweep with
+# FOILPRINT_SWEEP=flow_sweep_aoa_mirror.toml. Compare with runs/flow/aoa-baseline1/short/fold0.
+
+split = "aoa_extrapolation"
+run_name = "aoa-mirror1"
+shape_run = "aoa-mirror1"
+fold_scheme = "aoa_ends"
+k = 2
+folds = [0]              # ends only: trained on 0 to 10 degrees, scored outside
+final_model = false
+shape_candidates = [{ mirror = true }]
+
+[base]
+points_per_case = 4096
+pool_points = 65536
+wall_fraction = 0.1
+drag_gp_log = true
+drag_gp_suction_peak = true
+mirror = true
+
+# Twice the cases per epoch, so half the baseline's 120 epochs gives the same number of steps (about 8k).
+[[candidates]]
+name = "short"
+settings = { epochs = 60, eval_every = 10 }

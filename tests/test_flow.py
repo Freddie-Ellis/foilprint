@@ -386,3 +386,57 @@ def test_per_case_scores_are_written(tmp_path: Path) -> None:
     header, row = (tmp_path / "val_cases.csv").read_text(encoding="utf-8").splitlines()
     assert header.split(",") == list(PER_CASE_COLUMNS)
     assert row.startswith(name + ",") and "profiles" not in header
+
+
+def test_mirror_case_matches_the_panel_method_on_the_flipped_airfoil() -> None:
+    from foilprint import geometry, panel
+    from foilprint.flow_data import mirror_case, nearest_wall_fields, prior_fields
+    from foilprint.naming import parse_case_name
+
+    name = "airFoil2D_SST_50.0_6.0_4.0_4.0_12.0"
+    params = parse_case_name(name)
+    outline = geometry.naca_surface(params.naca, 100)
+    sol = panel.solve(outline, params.aoa_rad, 1.0)
+    flipped = geometry.mirror_encoder_input(outline[:-1].reshape(1, -1)).reshape(-1, 2)
+    flipped_sol = panel.solve(np.vstack([flipped, flipped[:1]]), -params.aoa_rad, 1.0)
+
+    rng = np.random.default_rng(0)
+    pick = rng.integers(0, len(sol.lengths), 400)
+    dist = 10 ** rng.uniform(-5, 0, 400)
+    dist[:50] = 0.0  # wall points
+    pos = sol.control_points[pick] + dist[:, None] * sol.normals[pick]
+    normals = np.where(dist[:, None] == 0, sol.normals[pick], 0.0)
+    prior, yplus, frac = prior_fields(name, pos, dist, normals, sol=sol)
+    case = CaseArrays(name=name, position=pos, sdf=dist, normals=normals, surface=dist == 0, prior=prior,
+                      yplus_est=yplus, bl_frac=frac, target=None, wall_fields=nearest_wall_fields(pos, sol))
+    mirrored = mirror_case(case)
+    prior_f, yplus_f, frac_f = prior_fields(name, mirrored.position, dist, mirrored.normals, sol=flipped_sol)
+    np.testing.assert_allclose(mirrored.prior, prior_f, atol=1e-6)
+    np.testing.assert_allclose(mirrored.yplus_est, yplus_f, rtol=1e-5)
+    np.testing.assert_allclose(mirrored.bl_frac, frac_f, atol=1e-6)
+    np.testing.assert_allclose(mirrored.wall_fields, nearest_wall_fields(mirrored.position, flipped_sol), atol=2e-4)
+    assert np.abs(case.wall_fields - mirrored.wall_fields).max() > 0.5  # the flip does change the inputs
+    np.testing.assert_allclose(mirror_case(mirrored).features(), case.features())
+
+
+def test_train_flow_with_mirrored_cases(tmp_path: Path) -> None:
+    names = _synthetic_names(10, seed=21)
+    cache_dir = tmp_path / "cache"
+    for i, n in enumerate(names):
+        save_case(cache_path(cache_dir, n), _synthetic_case(n, i))
+    cfg = FlowTrainConfig(prior_panels=150, drag_projection=False, width=32, depth=2, cond_hidden=16, epochs=2,
+                          cases_per_step=4, points_per_case=128, pool_points=1000, eval_every=2, mirror=True)
+    log: list[str] = []
+    for mirror in (False, True):
+        shape_cfg = ShapeTrainConfig(epochs=3, batch=5, n_per_side=16, hidden=32, latent=4, eval_every=3, mirror=mirror)
+        train(names[:8], names[8:], shape_cfg, tmp_path / f"shape{mirror}", cache_dir=cache_dir, device=CPU,
+              log=lambda _: None)
+    with pytest.raises(ValueError, match="mirrored"):
+        train_flow(names[:8], names[8:], tmp_path / "shapeFalse" / "model.pt", cfg, tmp_path / "bad", cache_dir,
+                   device=CPU, log=lambda _: None)
+    metrics = train_flow(names[:8], names[8:], tmp_path / "shapeTrue" / "model.pt", cfg, tmp_path / "flow", cache_dir,
+                         device=CPU, log=log.append)
+    assert np.isfinite(metrics["val_vel_rel_l2"])
+    assert any("pool ready: 16 cases" in line for line in log)
+    # Originals and flipped cases together have a mean angle of zero.
+    assert abs(torch.load(tmp_path / "flow" / "model.pt", weights_only=False)["norm"]["cond_mean"][-2]) < 1e-5

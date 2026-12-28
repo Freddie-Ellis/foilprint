@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import paths, splits
+from . import geometry, paths, splits
 from .cfd_loads import cfd_loads
 from .models.autoencoder import DEFAULT_WEIGHTS, MultiTaskShapeAE, multitask_loss
 from .naming import NACA_SCALE, NACA_SLOTS, parse_case_name
@@ -72,6 +72,10 @@ class ShapeTrainConfig(BaseModel):
     lr: float = 1e-3  # TODO: tune
     weight_decay: float = 1e-2  # 5-fold CV: 1e-4 and 1e-2 were indistinguishable
     seed: int = 0
+    fold_scheme: splits.FoldScheme = "random"
+    # Also train on every training airfoil flipped upside down (``mirror_arrays``), for flow models trained with
+    # ``FlowTrainConfig.mirror``. Validation airfoils are never flipped.
+    mirror: bool = False
     use_loads: bool = True
     eval_every: int = 10
     weights: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
@@ -128,6 +132,23 @@ def build_arrays(names: list[str], cfg: ShapeTrainConfig, loads: Loads | None, c
     arrays["cond"] = condition_arrays(names)
     arrays["loads"], arrays["loads_mask"] = loads_arrays(names, loads if cfg.use_loads else None)
     return arrays
+
+
+def mirror_arrays(arrays: Arrays) -> Arrays:
+    """The same samples flipped upside down (y -> -y), which negates the angle of attack and the lift.
+
+    The inviscid lift at angle a is exactly A sin(a) + B cos(a), so the flipped curve -Cl(-a) follows from a fit
+    to the original one. NACA parameters are masked out, as they have no negative camber.
+    """
+    a = np.radians(PANEL_ALPHAS_DEG)
+    coef, *_ = np.linalg.lstsq(np.column_stack([np.sin(a), np.cos(a)]), arrays["panel_cl"].T, rcond=None)
+    out = dict(arrays)
+    out["shape"] = geometry.mirror_encoder_input(arrays["shape"])
+    out["panel_cl"] = (np.column_stack([np.sin(a), -np.cos(a)]) @ coef).T.astype(np.float32)
+    out["naca_mask"] = np.zeros_like(arrays["naca_mask"])
+    out["cond"] = arrays["cond"] * np.array([-1.0, 1.0], dtype=np.float32)
+    out["loads"] = arrays["loads"] * np.array([-1.0, 1.0], dtype=np.float32)
+    return out
 
 
 # ---------------------------------------------------------- normalisation
@@ -273,6 +294,10 @@ def train(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     train_np = build_arrays(train_names, cfg, loads, cache_dir)
+    if cfg.mirror:  # the originals stay first (``latent_probes`` uses only those)
+        flipped = mirror_arrays(train_np)
+        train_np = {k: np.concatenate([v, flipped[k]]) for k, v in train_np.items()}
+    n_train = len(train_np["shape"])
     norm = fit_norm(train_np)
     train_t = to_tensors(train_np, norm, device)
     val_np = build_arrays(val_names, cfg, loads, cache_dir) if val_names else None
@@ -282,7 +307,7 @@ def train(
         n_in=train_np["shape"].shape[1], latent=cfg.latent, hidden=cfg.hidden, n_alphas=len(PANEL_ALPHAS_DEG)
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    steps_per_epoch = math.ceil(len(train_names) / cfg.batch)
+    steps_per_epoch = math.ceil(n_train / cfg.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg.lr, total_steps=cfg.epochs * steps_per_epoch)
 
     t0 = time.time()
@@ -291,7 +316,7 @@ def train(
         writer: csv.DictWriter[str] | None = None
         for epoch in range(1, cfg.epochs + 1):
             model.train()
-            perm = torch.randperm(len(train_names), device=device)
+            perm = torch.randperm(n_train, device=device)
             for i in range(0, len(perm), cfg.batch):
                 idx = perm[i:i + cfg.batch]
                 batch = {k: v[idx] for k, v in train_t.items()}
@@ -317,7 +342,9 @@ def train(
             log_file.flush()
 
     if val_t is not None and val_np is not None and val_names:
-        final.update(latent_probes(model, train_t, val_t, train_np, val_np, train_names, val_names))
+        n = len(train_names)
+        final.update(latent_probes(model, {k: v[:n] for k, v in train_t.items()}, val_t,
+                                   {k: v[:n] for k, v in train_np.items()}, val_np, train_names, val_names))
     torch.save(_checkpoint(model, cfg, norm, train_names, val_names or [], final), out_dir / "model.pt")
     (out_dir / "metrics.json").write_text(json.dumps(final, indent=2), encoding="utf-8")
     (out_dir / "config.json").write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
@@ -357,7 +384,7 @@ def cross_validate(
     log: Log = print,
 ) -> tuple[list[dict[str, float]], dict[str, float], dict[str, float]]:
     """Train on each of the k folds; return per-fold metrics, their mean and std."""
-    folds = splits.kfold(cases, k, cfg.seed)
+    folds = splits.validation_folds(cases, k, cfg.seed, cfg.fold_scheme)
     fold_metrics = [
         train(tr, va, cfg, out_dir / f"fold{i}", loads, cache_dir, device, log) for i, (tr, va) in enumerate(folds)
     ]

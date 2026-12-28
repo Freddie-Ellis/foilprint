@@ -23,3 +23,14 @@ def encoder_input(naca: tuple[float, ...], n_per_side: int = 64) -> np.ndarray:
     """
     pts = naca_surface(naca, n_per_side)[:-1]
     return pts.astype(np.float32).reshape(-1)
+
+
+def mirror_encoder_input(outlines: np.ndarray) -> np.ndarray:
+    """``encoder_input`` of the same airfoils flipped upside down (y -> -y), (n, 4 * n_per_side).
+
+    The trailing edge stays first and the other points are reversed, so the outline is still traversed in the
+    order ``naca_surface`` uses.
+    """
+    pts = outlines.reshape(len(outlines), -1, 2)
+    flipped = np.concatenate([pts[:, :1], pts[:, :0:-1]], axis=1) * np.array([1.0, -1.0], dtype=pts.dtype)
+    return flipped.reshape(outlines.shape)

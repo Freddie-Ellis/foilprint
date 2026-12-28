@@ -67,11 +67,12 @@ from .train_flow import (
 from .wall_forces import wall_force_weights_from_meshes
 
 # ------------------------------------------------------------ settings
-SPLIT: splits.SplitId = "scarce"  # the entry to predict; ``submission`` reads this too
+SPLIT: splits.SplitId = "aoa_extrapolation"  # the entry to predict; ``submission`` reads this too
 # Per split: the sweep whose selection.json names the final candidate, and the final model's folder in it. "final-gpu"
 # is final_training's model; "final-gpu-drag" is the same networks with refit_drag's GP.
 FINAL_MODELS: dict[str, tuple[str, str]] = {
-    "full": ("full-sweep2", "final-gpu"), "scarce": ("scarce-sweep1", "final-gpu-drag")}
+    "full": ("full-sweep2", "final-gpu"), "scarce": ("scarce-sweep1", "final-gpu-drag"),
+    "aoa_extrapolation": ("aoa-final1", "final-gpu")}
 SWEEP_RUN, REFIT_FOLDER = FINAL_MODELS[SPLIT]
 SWEEP_DIR: Path = paths.RUNS_DIR / "flow" / SWEEP_RUN
 DATA_ROOT: Path = paths.DATASET_ROOT
@@ -114,7 +115,8 @@ def refit_dir(sweep_dir: Path, refit_folder: str = REFIT_FOLDER) -> tuple[Path, 
     """The refit model folder of the sweep's chosen candidate, and whether to apply the drag projection.
 
     The projection is applied when the candidate's mean validation score with it is at least the score without
-    (both in ``selection.json``); the choice uses validation folds only.
+    (both in ``selection.json``); the choice uses validation folds only. For ``aoa_extrapolation`` those are the scores
+    of the hold-out run named in its ``selection.json``.
     """
     selection = json.loads((sweep_dir / "selection.json").read_text(encoding="utf-8"))
     chosen = selection["chosen"]

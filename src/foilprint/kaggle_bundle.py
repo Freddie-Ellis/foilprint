@@ -5,9 +5,9 @@
 The zip holds the code, the sweep's config, the cached inputs and targets of the official *training* cases, and
 FluidsBench's case lists (ids only), so the check against test cases also runs on Kaggle. ``WITH_FOLDS`` decides the rest:
 
-* True, for ``kaggle_sweep`` (``kaggle/scarce_sweep.ipynb``): what scoring the folds needs, which is the training
-  cases' meshes and reference values, and FluidsBench's scoring code.
-* False, for ``final_training`` alone (``kaggle/final_training.ipynb``): the finished sweep's ``selection.json``.
+* True, for ``kaggle_sweep`` (the sweep notebooks): what scoring the folds needs, which is the meshes and
+  reference values of the training cases they validate on, and FluidsBench's scoring code.
+* False, for ``final_training`` alone (``kaggle/final_training.ipynb``, ``kaggle/aoa_final.ipynb``): the sweep's ``selection.json``.
 
 It holds no data of any test case.
 """
@@ -20,16 +20,15 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from . import benchmark_score, paths, splits, wall_forces
-from .cfd_loads import cfd_loads
 from .flow_data import cache_path, wall_fields_path
-from .flow_sweep import load_sweep
+from .flow_sweep import SweepConfig, build_caches, load_sweep
 from .shape_targets import SAMPLE_VERSION
 from .train_shape import ShapeTrainConfig, shape_arrays
 
 # ------------------------------------------------------------ settings
-SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_scarce.toml"
-WITH_FOLDS: bool = True
-OUT_FILE: Path = paths.REPO / "results" / "kaggle" / "foilprint-scarce.zip"
+SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_aoa_final.toml"
+WITH_FOLDS: bool = False
+OUT_FILE: Path = paths.REPO / "results" / "kaggle" / "foilprint-aoa-final.zip"
 COMPRESSION_LEVEL: int = 1  # 9.6 MB cases shrink to 73%; higher levels are slower
 # Kaggle's upload page refused a sound 4.1 GB zip ("not a valid zip file") but took an 8.1 GB one. The likely cause is
 # its reading of zips between 2 and 4 GiB, as larger ones use the zip64 format. A bundle in that range is written again
@@ -42,11 +41,13 @@ WORKERS: int = 4  # processes reading simulations
 MESH_FILES: tuple[str, ...] = ("internal.vtu", "aerofoil.vtp", "freestream.vtp")
 
 
-def fill_caches(cases: list[str], split: splits.SplitId, with_folds: bool, log: splits.Log = print) -> None:
-    """Compute any small cache entry still missing: Kaggle's copy of the caches is read-only."""
+def fill_caches(sweep: SweepConfig, cases: list[str], with_folds: bool, log: splits.Log = print) -> None:
+    """Compute any cache entry still missing: Kaggle's copy of the caches is read-only."""
+    split = sweep.split
+    build_caches(sweep, log)
     shape_arrays(cases, ShapeTrainConfig().n_per_side, paths.CACHE_DIR)
-    cfd_loads(paths.DATASET_ROOT, cases, split, paths.CACHE_DIR / f"cfd_loads_{split}.json", log)
-    missing = [n for n in cases if not benchmark_score.truth_path(paths.CACHE_DIR, n).exists()] if with_folds else []
+    scored = sweep.validation_cases(cases) if with_folds else []
+    missing = [n for n in scored if not benchmark_score.truth_path(paths.CACHE_DIR, n).exists()]
     if missing:
         log(f"reference values for scoring: {len(missing)} cases")
         with ProcessPoolExecutor(WORKERS) as pool:
@@ -85,11 +86,12 @@ def bundle_files(sweep_config: Path, cases: list[str], with_folds: bool) -> dict
         paths.CACHE_DIR / f"cfd_loads_{sweep.split}.json",
         paths.CACHE_DIR / f"shape_samples_v{SAMPLE_VERSION}_n{n_side}.npz",
     ]
+    scored = set(sweep.validation_cases(cases)) if with_folds else set[str]()
     for name in cases:
         for panels in sorted({sweep.flow_config(c).prior_panels for c in candidates}):
             data += [cache_path(paths.CACHE_DIR, name, panels), wall_fields_path(paths.CACHE_DIR, name, panels)]
         data.append(wall_forces.weights_path(paths.CACHE_DIR, name))
-        if with_folds:
+        if name in scored:
             data.append(benchmark_score.truth_path(paths.CACHE_DIR, name))
             data += [paths.DATASET_ROOT / name / f"{name}_{part}" for part in MESH_FILES]
     files.update({f"data/{p.relative_to(paths.DATA_DIR).as_posix()}": p for p in data})
@@ -109,9 +111,10 @@ def run_kaggle_bundle(
     sweep_config: Path = SWEEP_CONFIG, out_file: Path = OUT_FILE, with_folds: bool = WITH_FOLDS,
     log: splits.Log = print,
 ) -> Path:
-    split = load_sweep(sweep_config).split
+    sweep = load_sweep(sweep_config)
+    split = sweep.split
     cases = splits.training_cases(paths.DATASET_ROOT, split)
-    fill_caches(cases, split, with_folds, log)
+    fill_caches(sweep, cases, with_folds, log)
     files = bundle_files(sweep_config, cases, with_folds)
     missing = [str(p) for p in files.values() if not p.exists()]
     if missing:

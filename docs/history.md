@@ -661,6 +661,116 @@ test cases, on 24 December 2026. They are the same 200 test cases as for `full`.
 
 This score must not guide any further choices for this split, nor for `full`, which has the same test cases.
 
+## 26. Would the `scarce` drag options help `full`?
+
+The drag GP of each `full` fold (`wall-share-0.1`) was refitted with log drag and the suction peak (section 24) and
+rescored on its 160 validation cases, with the networks unchanged. Run on 24 and 26 December 2026.
+
+| Score | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 | Mean | Mean Cd R² |
+|---|---|---|---|---|---|---|---|
+| No correction | 97.81 | 96.99 | 97.81 | 98.01 | 87.47 | 95.62 | 0.918 |
+| Submitted correction | 97.40 | 97.39 | 97.62 | 97.77 | 87.10 | 95.46 | 0.916 |
+| Log drag | 97.83 | 97.56 | 97.85 | 98.05 | 87.41 | **95.74** | **0.931** |
+| Suction peak | 96.13 | 97.27 | 97.39 | 97.46 | 87.69 | 95.19 | 0.898 |
+| Log drag and peak | 97.01 | 97.58 | 97.76 | 98.02 | 87.32 | 95.54 | 0.917 |
+| Saved by the run: no correction | 97.81 | 96.37 | 97.81 | 98.01 | 87.47 | 95.49 | 0.909 |
+| Saved by the run: submitted | 97.36 | 97.54 | 97.81 | 97.78 | 87.15 | 95.53 | 0.917 |
+
+- **Approximate:** the fold encoders are only on Iridis, so the validation shape codes were rebuilt from the outlines
+  (worst code, typical error 0.10 to 0.14 of a standard deviation). The submitted correction comes out within 0.19 of
+  its saved score on every fold.
+- Fold 1 has no saved per-case scores, so its uncorrected score also uses rebuilt codes. It is 0.62 above the saved
+  one, nearly all from Cd R² (0.959 against 0.910), which a few hard airfoils dominate.
+- Log drag and peak together, the version planned for a second `full` entry, is level with the submitted correction's
+  saved mean and below no correction scored the same way. The suction peak lowers the score here.
+- Log drag alone beats the submitted correction on all five folds (mean +0.29) and no correction on four of five
+  (mean +0.12). It was picked after comparing four options on these folds, so the gain may be slightly high.
+- Fold 4 stays near 87 with every option: two airfoils with true Cd 0.046 and 0.035 are predicted at about 0.010.
+- Score files and scripts: `results/full-v2-drag-options/` (not in git).
+- `TODO:` decide whether to submit a second `full` entry with log drag alone. It would need the final model's drag GP
+  refitted, new test predictions and one official evaluation, after the first entry is merged.
+
+## 27. Moving parts against FiLM on wakes: FiLM wins
+
+A test of a possible new small architecture, run on 26 December 2026. "Moving parts" adds up 8 learned shapes, and the
+airfoil sets each one's centre, width and strength along the wake. It was compared with a FiLM MLP of the same size and
+with the same parts unable to move or stretch (a neural POD). All predict the speed deficit behind the airfoil (x from
+1.02 to 3 chords) from outline, angle and Reynolds number, with no panel prior. Data: `full` training cases only, 640 to
+train and 160 to validate. 10,000 steps, the better of two learning rates, 3 seeds.
+
+| Mean validation error | 10k parameters | 30k | 100k |
+|---|---|---|---|
+| Fixed parts | | 5.07% | |
+| Moving parts | 1.86% | 1.71% | 1.87% |
+| **FiLM MLP** | **1.51%** | **1.15%** | **1.07%** |
+
+- FiLM won at every size and on every seed, so moving parts failed the rule set before the run.
+- Moving parts led after 1,500 steps (4.9% against 6.7% at 10k), so it learns faster at first and then stalls. Its
+  training error stalls too, so this version is too rigid rather than overfitting.
+- Moving helps a lot against fixed parts, but FiLM can already shift and stretch its inputs.
+- Limits: one design, wakes only, and the best learning rate was the highest one tried for every model.
+- Code and runs: `results/moving-parts-test/` (not in git).
+
+## 28. A boundary layer march as a drag GP input
+
+Run on 27 December 2026 on the 800 `full` training cases. The panel method's surface speed drives the textbook integral
+boundary layer equations from the stagnation point along both sides: Thwaites until the momentum thickness Reynolds
+number reaches 200, then Head's turbulent method. The momentum thickness and shape factor H at 0.95 chord give a
+Squire-Young drag estimate. Nothing is fitted to our data.
+
+| Angle | Cases | Median estimate / RANS total Cd | 10% to 90% |
+|---|---|---|---|
+| -6 to 0 | 210 | 0.997 | 0.978 to 1.009 |
+| 0 to 5 | 225 | 1.005 | 0.984 to 1.019 |
+| 5 to 10 | 201 | 1.021 | 0.988 to 1.056 |
+| 10 to 16 | 164 | 1.108 | 1.041 to 1.246 |
+
+Pressure Cd R² of the log drag GP on the `full-sweep2` folds, with the estimate (as a log) and H as extra inputs:
+
+| Inputs | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 | Mean of median errors |
+|---|---|---|---|---|---|---|
+| Shape codes (validation codes rebuilt, section 26) | 0.998 | 0.998 | 0.996 | 0.997 | 0.660 | 0.27e-4 |
+| Shape codes, estimate | 0.998 | 0.998 | 0.966 | 0.996 | 0.750 | 0.16e-4 |
+| Shape codes, estimate, H | 0.998 | 0.998 | 0.970 | 0.997 | 0.749 | 0.15e-4 |
+| Outline components | 0.997 | 0.962 | 0.992 | 0.994 | 0.655 | 0.21e-4 |
+| Outline components, estimate | 0.999 | 0.993 | 0.997 | 0.999 | 0.721 | 0.12e-4 |
+| Outline components, estimate, H | 0.999 | 0.993 | 0.997 | 0.999 | 0.721 | 0.13e-4 |
+
+- The rule set beforehand was to beat log drag alone on at least four folds. With the shape codes the model uses, the
+  estimate wins only folds 1 and 4 (H: 1 and 4), so it **fails**. With outline components (8, exact for every case) it
+  wins all five.
+- It makes typical errors 40% to 45% smaller. The loss on fold 2 comes mostly from one airfoil at 14.4 degrees, where the
+  estimate is 0.056 against a true 0.035.
+- H reaches its cap of 3 on 78% of the airfoils above 10 degrees, so it says little there, and adds little to the GP.
+- It misses fold 4's two airfoils (true Cd 0.046 and 0.035, estimates 0.012 and 0.009).
+- `TODO:` whether the momentum thickness and H along the surface help the flow network itself, which needs a GPU run.
+- Code and results: `results/bl-march-test/` (not in git).
+
+## 29. The official `aoa_extrapolation` test score: 88.33
+
+The final angle split model ([plan](aoa-extrapolation-plan.md)) was scored once by FluidsBench's evaluator on the 196 test
+cases, on 28 December 2026.
+
+| | Test | Best published (PhysicsNeMo ensemble) |
+|---|---|---|
+| Overall score | **88.33** | 90.18 |
+| Velocity error | 1.56% | 1.03% |
+| Pressure error | 4.67% | 4.25% |
+| Wall pressure error | 2.54% | 2.02% |
+| Wall shear error | 3.26% | 2.20% |
+| Cd R² | 0.844 | 0.832 |
+| Cl R² | 0.9998 | 0.9998 |
+| Velocity profile R² | 0.996 | 0.998 |
+
+- Against the 26 `aoa_extrapolation` submission files in the repository on 28 December, it would be 9th.
+- The prediction made beforehand was about 90.5, likely 88.5 to 91.5, so it landed just below that range.
+- Two stalled thin airfoils (`50.077_-4.416_2.834_4.029_1.0_5.156` and `37.191_-4.384_1.742_3.249_0.0_5.697`) cost 4.93 points
+  in the four field errors. They cost the other entries in the top 15 between 4.2 and 5.1, so they do not explain the gap.
+- The gap is on the other 194 airfoils. Field errors there cost 4.32 points, against 1.96 to 2.91 for the top five. Mean
+  errors there are 0.94% velocity and 2.07% shear, against 0.40% and 1.00% for the best published entry.
+- The Cd R² is higher than that of the eight entries above except Stochos DIM-GP.
+- These are test results. They are recorded here, and must not be used to choose settings.
+
 ## Ideas not yet tried
 
 - Fourier features of surface position and log wall distance (the nearest-wall inputs are in, section 17).
@@ -668,4 +778,4 @@ This score must not guide any further choices for this split, nor for `full`, wh
 - Longer training (300 epochs) and a bigger network (width 384, depth 8). Both are in the HPC sweep.
 - Mirror symmetry: a cheap check of whether predictions break the y → −y symmetry, then either augmenting the
   data or symmetrising the predictions.
-- The `aoa_extrapolation` split. It needs folds held out by angle, and a GP mean that extrapolates in angle.
+- The `aoa_extrapolation` split: see [the plan](aoa-extrapolation-plan.md).

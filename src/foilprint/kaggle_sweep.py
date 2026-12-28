@@ -1,11 +1,12 @@
-"""Run a whole sweep in one Kaggle session: shape encoders, flow folds, selection, then the final model.
+"""Run a whole sweep in one Kaggle session: shape encoders, flow folds, selection, then the final model if wanted.
 
-Edit the settings block below, then run (on Kaggle, ``kaggle/scarce_sweep.ipynb`` does this):
+Edit the settings block below, then run (on Kaggle, the sweep notebooks in ``kaggle/`` do this):
 
     python -m foilprint.kaggle_sweep
 
 The folds run side by side, one per GPU, and are scored on their validation cases (official training cases). The best
-candidate is then trained on every training case by ``final_training``, alone on one GPU, so its recorded time is clean.
+candidate is then trained on every training case by ``final_training``, alone on one GPU, so its recorded time is clean
+(unless the sweep sets ``final_model = false``).
 Finished folds are skipped when it is run again in the same folder.
 """
 
@@ -28,7 +29,8 @@ from .final_training import run_final_training
 from .flow_sweep import SweepConfig, collect, load_sweep, results_markdown, train_shape_run
 
 # ------------------------------------------------------------ settings
-SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_scarce.toml"
+# The notebooks name their sweep in FOILPRINT_SWEEP; the default is the `scarce` one.
+SWEEP_CONFIG: Path = paths.REPO / "configs" / os.environ.get("FOILPRINT_SWEEP", "flow_sweep_scarce.toml")
 # No fold starts later than this, so that the final training still fits in Kaggle's 12-hour session. A candidate with
 # missing folds cannot be chosen.
 LAST_FOLD_START_H: float = 7.5
@@ -45,7 +47,7 @@ def check_scoring(sweep: SweepConfig, log: splits.Log = print) -> None:
     import airfrans as af
 
     scored = []
-    for name in splits.training_cases(paths.DATASET_ROOT, sweep.split)[:2]:
+    for name in sweep.validation_cases(splits.training_cases(paths.DATASET_ROOT, sweep.split))[:2]:
         sim = af.Simulation(root=str(paths.DATASET_ROOT), name=name)
         scored.append(score_case(paths.DATASET_ROOT, name, sim.velocity.copy(), sim.pressure[:, 0].copy(),
                                  sweep.split, paths.CACHE_DIR))
@@ -127,7 +129,8 @@ def run_kaggle_sweep(
     if summary["chosen"] is None:
         raise RuntimeError("no candidate finished all its folds, so there is nothing to train")
     log(f"folds done after {(time.time() - start) / 3600:.2f} h")
-    run_final_training(sweep_config, log=log)
+    if sweep.final_model:
+        run_final_training(sweep_config, log=log)
 
 
 if __name__ == "__main__":

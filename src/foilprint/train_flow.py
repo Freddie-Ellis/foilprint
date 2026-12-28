@@ -55,6 +55,7 @@ from .flow_data import (
     build_wall_fields_cache,
     cache_path,
     load_case,
+    mirror_case,
     panel_solution,
 )
 from .models.autoencoder import MultiTaskShapeAE
@@ -149,6 +150,10 @@ class FlowTrainConfig(BaseModel):
     # Inputs left out of the network, by name in FEATURE_NAMES (e.g. WALL_ONLY_FEATURES). Dropping the wall-only
     # inputs scored 81.3 vs 87.7 on fold 0 (one seed each), so none are dropped by default.
     drop_features: list[str] = Field(default_factory=list)
+    # Also train on every training case flipped upside down (``mirror_case``), which gives the network negative angles
+    # of attack. Needs a shape encoder trained with ``ShapeTrainConfig.mirror``. The drag GP uses the originals only.
+    # An epoch has twice the steps. TODO: compare on the aoa_extrapolation hold-out (docs/aoa-extrapolation-plan.md).
+    mirror: bool = False
     eval_every: int = 10
     seed: int = 0
 
@@ -204,15 +209,21 @@ def encode_shapes(names: list[str], encoder_path: Path, cache_dir: Path | None, 
 
 @torch.no_grad()
 def encode_with(
-    model: MultiTaskShapeAE, state: dict[str, Any], names: list[str], cache_dir: Path | None, device: torch.device
+    model: MultiTaskShapeAE, state: dict[str, Any], names: list[str], cache_dir: Path | None, device: torch.device,
+    mirror: bool = False,
 ) -> np.ndarray:
-    """``encode_shapes`` with an encoder already loaded by ``load_encoder``; ``cache_dir=None`` caches nothing."""
+    """``encode_shapes`` with an encoder already loaded by ``load_encoder``; ``cache_dir=None`` caches nothing.
+
+    ``mirror`` encodes the airfoils flipped upside down.
+    """
     cfg = ShapeTrainConfig(**state["config"])
     mean, std = (np.asarray(a, dtype=np.float32) for a in state["norm"]["shape"])
     if cache_dir is None:  # the outlines alone: the samples' other arrays are training targets
         outlines = np.stack([geometry.encoder_input(parse_case_name(n).naca, cfg.n_per_side) for n in names])
     else:
         outlines = shape_arrays(names, cfg.n_per_side, cache_dir)["shape"]
+    if mirror:
+        outlines = geometry.mirror_encoder_input(outlines)
     shape = (outlines - mean) / std
     return model.encode(torch.as_tensor(shape, device=device)).cpu().numpy()
 
@@ -222,6 +233,18 @@ def conditions(names: list[str], z: np.ndarray) -> np.ndarray:
     cases = [parse_case_name(n) for n in names]
     extra = np.array([[c.aoa_deg, math.log10(c.reynolds)] for c in cases], dtype=np.float32)
     return np.hstack([z.astype(np.float32), extra])
+
+
+def mirror_conditions(
+    names: list[str], encoder_path: Path, cache_dir: Path | None, device: torch.device
+) -> np.ndarray:
+    """``conditions`` of the cases flipped upside down: the flipped outline's z, and minus the angle of attack."""
+    model, state = load_encoder(encoder_path, device)
+    if not state["config"].get("mirror", False):
+        raise ValueError(f"{encoder_path} was not trained on mirrored airfoils (ShapeTrainConfig.mirror)")
+    cond = conditions(names, encode_with(model, state, names, cache_dir, device, mirror=True))
+    cond[:, -2] *= -1.0
+    return cond
 
 
 def drag_gp_inputs(cond: np.ndarray, sols: Iterable[panel.PanelSolution], cfg: FlowTrainConfig) -> np.ndarray:
@@ -563,6 +586,7 @@ def training_pool(
     """The training point pool and the normalisation fitted on it, read in one pass over the training cases.
 
     Also returns each case's CFD pressure drag when the drag projection is on (the drag GP's targets).
+    With ``cfg.mirror`` the flipped cases follow the originals, and ``cond_train`` holds both.
     """
     cdp_train: list[float] = []
 
@@ -572,9 +596,12 @@ def training_pool(
             if cfg.drag_projection:
                 cdp_train.append(float(pressure_forces(case, wall_forces.load_weights(cache_dir, n))[0]))
             yield case
+        if cfg.mirror:
+            for n in train_names:
+                yield mirror_case(load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels))
 
     feats, targs, walls, nears, n_wall = build_pool(
-        train_names, cases(), cfg.pool_points, cfg.wall_scale, cfg.prior, cfg.seed, columns, cfg.near_wall,
+        train_names * (2 if cfg.mirror else 1), cases(), cfg.pool_points, cfg.wall_scale, cfg.prior, cfg.seed, columns, cfg.near_wall,
     )
     norm = fit_flow_norm(feats, targs, cond_train, columns)
     for array, mean, std in ((feats, norm.feat_mean, norm.feat_std), (targs, norm.target_mean, norm.target_std)):
@@ -660,8 +687,11 @@ def train_flow(
 
     cond_train = conditions(train_names, encode_shapes(train_names, encoder_path, cache_dir, device))
     columns = feature_columns(cfg.drop_features, cfg.nearest_wall_features)
-    pool, norm, cdp_train = training_pool(train_names, cond_train, cfg, columns, cache_dir)
-    log(f"  pool ready: {len(train_names)} cases x {cfg.pool_points} points ({time.time() - t0:.0f} s)"
+    cond_pool = cond_train
+    if cfg.mirror:
+        cond_pool = np.vstack([cond_train, mirror_conditions(train_names, encoder_path, cache_dir, device)])
+    pool, norm, cdp_train = training_pool(train_names, cond_pool, cfg, columns, cache_dir)
+    log(f"  pool ready: {len(cond_pool)} cases x {cfg.pool_points} points ({time.time() - t0:.0f} s)"
         + (f"; wall + near-wall points per case: median {int(np.median(pool.n_wall.numpy()))}" if cfg.near_wall else ""))
 
     val_cases: list[CaseArrays] = []
@@ -682,7 +712,7 @@ def train_flow(
 
     model = FiLMFlowNet(len(columns), pool.cond.shape[1], N_OUT, cfg.width, cfg.depth, cfg.cond_hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    steps_per_epoch = math.ceil(len(train_names) / cfg.cases_per_step)
+    steps_per_epoch = math.ceil(len(cond_pool) / cfg.cases_per_step)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg.lr, total_steps=cfg.epochs * steps_per_epoch)
     gen = torch.Generator().manual_seed(cfg.seed)
     log(f"  model: {sum(p.numel() for p in model.parameters()):,} parameters")
@@ -798,7 +828,7 @@ def run_flow_training(
     """Cache data, then train the requested folds and optionally the all-case refit."""
     selection = json.loads((shape_run / "selection.json").read_text(encoding="utf-8"))
     k = int(selection["k"])
-    shape_seed = int(json.loads((shape_run / "final" / "config.json").read_text(encoding="utf-8"))["seed"])
+    shape_cfg = ShapeTrainConfig.model_validate_json((shape_run / "final" / "config.json").read_text(encoding="utf-8"))
     cases = splits.training_cases(data_root, cfg.split)
     build_training_cache(data_root, cases, cfg.split, cache_dir, log=log, panels=cfg.prior_panels)
     if cfg.nearest_wall_features:
@@ -808,7 +838,7 @@ def run_flow_training(
 
     out_dir = paths.RUNS_DIR / "flow" / (run_name or f"{cfg.split}-{time.strftime('%Y%m%d-%H%M%S')}")
     results: dict[str, dict[str, float]] = {}
-    fold_pairs = splits.kfold(cases, k, shape_seed)
+    fold_pairs = splits.validation_folds(cases, k, shape_cfg.seed, shape_cfg.fold_scheme)
     for fold in folds:
         train_names, val_names = fold_pairs[fold]
         encoder = shape_fold_encoder(shape_run, fold, val_names)
