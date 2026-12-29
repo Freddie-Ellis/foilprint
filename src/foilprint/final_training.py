@@ -1,6 +1,6 @@
 """Train the submitted model on one GPU: the shape encoder, then the flow network, both on all training cases.
 
-Edit the settings block below, then run (on Kaggle, ``kaggle/final_training.ipynb`` and ``kaggle/aoa_final.ipynb`` do this):
+Edit the settings block below, then run (on Kaggle, the final training notebooks in ``kaggle/`` do this):
 
     python -m foilprint.final_training
 

@@ -18,6 +18,7 @@ from foilprint.train_flow import N_OUT, FlowTrainConfig
 from foilprint.train_shape import ShapeTrainConfig
 
 FULL_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_full.toml"  # whichever split the settings name
+FULL_V2_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_full_v2.toml"
 SCARCE_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_scarce.toml"
 AOA_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_aoa_final.toml"
 
@@ -195,6 +196,46 @@ def test_aoa_entry_states_its_overlap_with_the_other_splits(tmp_path: Path) -> N
     assert "3 short development runs (1.5 GPU hours" in notes
     assert "80.00 without the drag correction, 90.00 with it, and 92.00 with mirrored" in notes and "scored 91.00" in notes
     assert "Iridis" not in notes and "EPYC" not in notes
+
+
+def test_second_full_entry_names_the_first_and_its_changes(tmp_path: Path) -> None:
+    _write_entry(tmp_path)
+    state = torch.load(tmp_path / "model.pt", weights_only=False)
+    state["config"] |= {"smooth_prior": True, "drag_gp_log": True}
+    torch.save(state, tmp_path / "model.pt")
+    sweep = load_sweep(FULL_V2_SWEEP).model_copy(update={"run_name": str(tmp_path / "sweep")})
+    for i in sweep.folds:
+        folder = sweep.out_dir / sweep.candidates[0].name / f"fold{i}"
+        folder.mkdir(parents=True)
+        (folder / "metrics.json").write_text(json.dumps({"time_s": 7200.0}), encoding="utf-8")
+    for path, name, mean in ((sweep.out_dir / "selection.json", sweep.candidates[0].name, 96.5),
+                             (tmp_path / "first.json", "old", 95.25)):
+        path.write_text(json.dumps({"chosen": name, "candidates": [
+            {"name": name, "bench_proj_overall_score": {"mean": mean}}]}), encoding="utf-8")
+
+    def run(submission_id: str) -> dict[str, Any]:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(submission, "load_sweep", lambda _: sweep)
+            return submission.run_submission(
+                tmp_path, FULL_V2_SWEEP, tmp_path / "no-sacct.txt", submission_id, "A Person", "An Institution",
+                "CC-BY-4.0", tmp_path / "cache", log=lambda _: None, first_selection=tmp_path / "first.json")
+
+    config = run("foilprint-full-v2")
+    revision = config["result_revision"]
+    assert (revision["series_id"], revision["version"], revision["supersedes"]) == (
+        "foilprint-full", 2, "foilprint-full-v1")
+    method = config["participant"]["methodology"]
+    assert "replaces foilprint-full-v1, whose test score was known" in method["record_note"]
+    assert "interpolated between panels" in method["architecture"]["description"]
+    gp = next(c for c in method["architecture"]["components"] if c["id"] == "drag-gp")["description"]
+    assert "logarithm of pressure drag" in gp and "lowest Cp" not in gp
+    notes = method["training"]["stages"][1]["compute"]["measurement_notes"]
+    assert "5 runs, 10.0 hours" in notes and "was 96.50, against 95.25 for version 1" in notes
+
+    state["config"]["smooth_prior"] = False
+    torch.save(state, tmp_path / "model.pt")
+    with pytest.raises(ValueError, match="does not use it"):
+        run("foilprint-full-v2")
 
 
 def test_sweep_of_another_split_is_refused(tmp_path: Path, sacct: Path) -> None:

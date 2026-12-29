@@ -114,6 +114,15 @@ When the collect job has run, the table is at the end of
 partial results while tasks are still running, submit
 `sbatch hpc/slurm/collect.slurm configs/flow_sweep_full.toml` yourself.
 
+### The `full` v2 folds
+
+`configs/flow_sweep_full_v2.toml` (run `full-sweep3`) trains the smooth prior and log drag on the five folds, reusing the
+caches and shape encoders of `full-sweep2`. Copy the code over first, on the PC, then submit it like any other sweep:
+
+```powershell
+scp -r C:\dev\foilprint\src C:\dev\foilprint\hpc C:\dev\foilprint\configs iridis:~/foilprint/
+```
+
 ## Downloading results to your PC
 
 The collect job leaves two archives in `results/` on Iridis:

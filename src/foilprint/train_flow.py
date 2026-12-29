@@ -51,6 +51,7 @@ from .flow_data import (
     PRIOR_PANELS_PER_SIDE,
     CaseArrays,
     attach_wall_fields,
+    smooth_prior_case,
     build_training_cache,
     build_wall_fields_cache,
     cache_path,
@@ -93,10 +94,17 @@ def feature_columns(drop: list[str], nearest_wall: bool = False) -> list[int]:
     return [i for i, n in enumerate(FEATURE_NAMES) if n not in left_out]
 
 
-def load_flow_case(cache_dir: Path, name: str, nearest_wall: bool, panels: int = PRIOR_PANELS_PER_SIDE) -> CaseArrays:
-    """A cached case (prior with ``panels`` per side), with its nearest-wall fields when the model uses them."""
+def load_flow_case(
+    cache_dir: Path, name: str, nearest_wall: bool, panels: int = PRIOR_PANELS_PER_SIDE, smooth_prior: bool = False,
+) -> CaseArrays:
+    """A cached case (prior with ``panels`` per side), with its nearest-wall fields when the model uses them.
+
+    ``smooth_prior`` applies ``smooth_prior_case``, which needs those fields.
+    """
     case = load_case(cache_path(cache_dir, name, panels), name)
-    return attach_wall_fields(case, cache_dir, panels) if nearest_wall else case
+    if nearest_wall:
+        attach_wall_fields(case, cache_dir, panels)
+    return smooth_prior_case(case, panel_solution(name, panels)) if smooth_prior else case
 
 
 PriorKind = Literal["wall_law", "panel"]
@@ -129,6 +137,11 @@ class FlowTrainConfig(BaseModel):
     # derives them from the PRIOR_PANELS_PER_SIDE ones). Fold 0: 150 -> 300 took 95.3 -> 95.9 (history.md, section 19).
     # Models saved before this setting used 150. TODO: try 600 (prior discretisation error against 1,200).
     prior_panels: int = 300
+    # Interpolate the prior along the wall instead of reading it at the panels' singular edges
+    # (``flow_data.smooth_prior_case``). Off in all submitted models. Fold 0,
+    # default budget: 95.9 -> 96.5 (history.md, section 30). At 625 epochs: 97.4 -> 97.7.
+    # Better on all five `full` folds: 96.19 against 95.53 with log drag (docs/history.md, section 30).
+    smooth_prior: bool = False
     channel_weights: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0, 0.1])  # TODO: tune nu_t weight
     # Wall-factor length [chord]. Measured on 3 cases: 5e-5 gives near-wall targets about the size of
     # far-field ones (p99 ~1 vs ~0.4-0.9); 2e-4 has p99 up to ~6, 1e-3 up to ~37. TODO: sweep on k-fold.
@@ -592,13 +605,13 @@ def training_pool(
 
     def cases() -> Iterable[CaseArrays]:
         for n in train_names:
-            case = load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels)
+            case = load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels, cfg.smooth_prior)
             if cfg.drag_projection:
                 cdp_train.append(float(pressure_forces(case, wall_forces.load_weights(cache_dir, n))[0]))
             yield case
         if cfg.mirror:
             for n in train_names:
-                yield mirror_case(load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels))
+                yield mirror_case(load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels, cfg.smooth_prior))
 
     feats, targs, walls, nears, n_wall = build_pool(
         train_names * (2 if cfg.mirror else 1), cases(), cfg.pool_points, cfg.wall_scale, cfg.prior, cfg.seed, columns, cfg.near_wall,
@@ -698,7 +711,7 @@ def train_flow(
     cond_val = np.zeros((0, pool.cond.shape[1]), dtype=np.float32)
     prior_metrics: dict[str, float] = {}
     if val_names:
-        val_cases = [load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels) for n in val_names]
+        val_cases = [load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels, cfg.smooth_prior) for n in val_names]
         cond_val = conditions(val_names, encode_shapes(val_names, encoder_path, cache_dir, device))
         prior_metrics = mean_metrics([field_metrics(prior_prediction(c, cfg.prior), c) for c in val_cases], "prior_")
         log(f"  {cfg.prior} prior alone: " + ", ".join(f"{k} {v:.4f}" for k, v in prior_metrics.items()))

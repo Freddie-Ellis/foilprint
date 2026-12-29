@@ -89,11 +89,17 @@ def wall_law_fields(
     """
     vt, u_tau = surface_friction(sol, reynolds)
     _, nearest = cKDTree(sol.control_points).query(position[:, :2])
-    ue = np.maximum(np.abs(vt[nearest]), U_EDGE_MIN)
-    ut = np.abs(u_tau[nearest])
+    yplus, f = damping(sdf, vt[nearest], u_tau[nearest], reynolds)
+    return yplus, f, np.sign(u_tau[nearest]) * np.abs(u_tau[nearest])**2
+
+
+def damping(sdf: np.ndarray, vt: np.ndarray, u_tau: np.ndarray, reynolds: float) -> tuple[np.ndarray, np.ndarray]:
+    """y+ and damping factor f per point, from its wall distance and its wall point's edge and friction velocities."""
+    ue = np.maximum(np.abs(vt), U_EDGE_MIN)
+    ut = np.abs(u_tau)
     yplus = np.maximum(sdf, 0.0) * ut * reynolds
     g = np.maximum(ut * musker_uplus(yplus) / ue, 0.0)
-    return yplus, smooth_cap(g, EDGE_SHARPNESS), np.sign(u_tau[nearest]) * ut**2
+    return yplus, smooth_cap(g, EDGE_SHARPNESS)
 
 
 def smooth_cap(g: np.ndarray, p: float) -> np.ndarray:

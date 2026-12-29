@@ -76,3 +76,23 @@ def test_scarce_bundle_has_only_training_cases_and_no_profile_truth() -> None:
     test = splits.test_ids("scarce")
     assert not any(case in name for name in files if name.startswith("data/") for case in test)
     assert not any("releases/" in name or "profile-truth" in name for name in files)
+
+
+@pytest.mark.skipif(not paths.DATASET_ROOT.exists(), reason="needs the AirfRANS data")
+def test_code_only_bundle_holds_no_training_data() -> None:
+    cases = splits.training_cases(paths.DATASET_ROOT, "scarce")
+    files = kaggle_bundle.bundle_files(SCARCE, cases, with_folds=False, code_only=True)
+    assert files and not any(name.startswith("data/") for name in files)
+    assert {"code/src/foilprint/final_training.py", f"code/configs/{SCARCE.name}"} <= files.keys()
+
+
+@pytest.mark.skipif(not (paths.RUNS_DIR / "shape_ae" / "scarce-kaggle").exists(), reason="needs the scarce encoders")
+def test_scarce_v2_bundle_brings_the_encoders_and_changes_only_the_prior() -> None:
+    config = paths.REPO / "configs" / "flow_sweep_scarce_v2.toml"
+    cases = splits.training_cases(paths.DATASET_ROOT, "scarce")
+    files = kaggle_bundle.bundle_files(config, cases, with_folds=True, code_only=True)
+    assert not any(name.startswith("data/") or "releases/" in name for name in files)
+    assert sum(name.startswith("runs/shape_ae/") and "/fold" in name for name in files) == 5
+    sweep, first = load_sweep(config), load_sweep(SCARCE)
+    new, old = (s.flow_config(s.candidates[0]).model_dump() for s in (sweep, first))
+    assert {key for key in new if new[key] != old[key]} == {"smooth_prior", "drag_gp_log", "drag_gp_suction_peak"}

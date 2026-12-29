@@ -7,7 +7,12 @@ FluidsBench's case lists (ids only), so the check against test cases also runs o
 
 * True, for ``kaggle_sweep`` (the sweep notebooks): what scoring the folds needs, which is the meshes and
   reference values of the training cases they validate on, and FluidsBench's scoring code.
-* False, for ``final_training`` alone (``kaggle/final_training.ipynb``, ``kaggle/aoa_final.ipynb``): the sweep's ``selection.json``.
+* False, for ``final_training`` alone (``kaggle/final_training.ipynb``, ``kaggle/aoa_final.ipynb``,
+  ``kaggle/full_v2_final.ipynb``): the sweep's ``selection.json``.
+
+``CODE_ONLY`` leaves the training data out, for when a dataset already on Kaggle holds the same data
+(``kaggle/full_v2_final.ipynb`` and ``kaggle/scarce_v2_sweep.ipynb`` read it from the first entries' datasets). With
+``WITH_FOLDS`` it adds the sweep's trained shape encoders instead, so the folds use the same ones as before.
 
 It holds no data of any test case.
 """
@@ -26,9 +31,10 @@ from .shape_targets import SAMPLE_VERSION
 from .train_shape import ShapeTrainConfig, shape_arrays
 
 # ------------------------------------------------------------ settings
-SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_aoa_final.toml"
-WITH_FOLDS: bool = False
-OUT_FILE: Path = paths.REPO / "results" / "kaggle" / "foilprint-aoa-final.zip"
+SWEEP_CONFIG: Path = paths.REPO / "configs" / "flow_sweep_scarce_v2.toml"
+WITH_FOLDS: bool = True
+CODE_ONLY: bool = True  # no training data: only code, config, case lists, and the selection or shape encoders
+OUT_FILE: Path = paths.REPO / "results" / "kaggle" / "foilprint-scarce-v2-code.zip"
 COMPRESSION_LEVEL: int = 1  # 9.6 MB cases shrink to 73%; higher levels are slower
 # Kaggle's upload page refused a sound 4.1 GB zip ("not a valid zip file") but took an 8.1 GB one. The likely cause is
 # its reading of zips between 2 and 4 GiB, as larger ones use the zip64 format. A bundle in that range is written again
@@ -60,7 +66,7 @@ def _build_truth(name: str, split: splits.SplitId) -> None:
     benchmark_score.case_truth(af.Simulation(root=str(paths.DATASET_ROOT), name=name), name, split, paths.CACHE_DIR)
 
 
-def bundle_files(sweep_config: Path, cases: list[str], with_folds: bool) -> dict[str, Path]:
+def bundle_files(sweep_config: Path, cases: list[str], with_folds: bool, code_only: bool = False) -> dict[str, Path]:
     """Path in the zip -> file. The layout mirrors what ``paths`` and ``splits`` expect (see the notebooks)."""
     sweep = load_sweep(sweep_config)
     selection = sweep.out_dir / "selection.json"
@@ -80,6 +86,10 @@ def bundle_files(sweep_config: Path, cases: list[str], with_folds: bool) -> dict
         benchmark += [spec / "velocity-profiles-v1.json", *sorted((fluidsbench / "reference").rglob("*.py")),
                       fluidsbench / "examples" / "airfrans-profile-extraction" / "extract.py"]
     files.update({f"fluidsbench/{p.relative_to(fluidsbench).as_posix()}": p for p in benchmark})
+    if code_only:
+        if with_folds:
+            files.update({f"runs/{p.relative_to(paths.RUNS_DIR).as_posix()}": p for p in shape_run_files(sweep)})
+        return files
     n_side = ShapeTrainConfig().n_per_side
     data = [
         paths.DATASET_ROOT / "manifest.json",
@@ -98,6 +108,14 @@ def bundle_files(sweep_config: Path, cases: list[str], with_folds: bool) -> dict
     return files
 
 
+def shape_run_files(sweep: SweepConfig) -> list[Path]:
+    """What the flow folds and ``final_training`` read of a finished shape run: the chosen encoders and their settings."""
+    chosen = json.loads((sweep.shape_dir / "selection.json").read_text(encoding="utf-8"))["chosen"]
+    return [sweep.shape_dir / "selection.json", sweep.shape_dir / "final" / "config.json",
+            sweep.shape_dir / "final" / "model.pt",
+            *(sweep.shape_dir / f"cand{chosen}" / f"fold{fold}" / "model.pt" for fold in sweep.folds)]
+
+
 def write_zip(out_file: Path, files: dict[str, Path], compress_caches: bool, log: splits.Log = print) -> None:
     with zipfile.ZipFile(out_file, "w", zipfile.ZIP_DEFLATED, compresslevel=COMPRESSION_LEVEL) as z:
         for i, (name, path) in enumerate(files.items(), 1):
@@ -109,13 +127,14 @@ def write_zip(out_file: Path, files: dict[str, Path], compress_caches: bool, log
 
 def run_kaggle_bundle(
     sweep_config: Path = SWEEP_CONFIG, out_file: Path = OUT_FILE, with_folds: bool = WITH_FOLDS,
-    log: splits.Log = print,
+    code_only: bool = CODE_ONLY, log: splits.Log = print,
 ) -> Path:
     sweep = load_sweep(sweep_config)
     split = sweep.split
     cases = splits.training_cases(paths.DATASET_ROOT, split)
-    fill_caches(sweep, cases, with_folds, log)
-    files = bundle_files(sweep_config, cases, with_folds)
+    if not code_only:
+        fill_caches(sweep, cases, with_folds, log)
+    files = bundle_files(sweep_config, cases, with_folds, code_only)
     missing = [str(p) for p in files.values() if not p.exists()]
     if missing:
         raise FileNotFoundError(f"{len(missing)} files missing, e.g. {missing[0]}")
@@ -131,7 +150,7 @@ def run_kaggle_bundle(
         if tmp.stat().st_size < REFUSED_SIZES[1]:
             raise RuntimeError(f"still {tmp.stat().st_size / 1e9:.1f} GB, which Kaggle's upload page may refuse")
     tmp.replace(out_file)
-    log(f"{out_file}: {out_file.stat().st_size / 1e9:.1f} GB")
+    log(f"{out_file}: {out_file.stat().st_size / 1e6:,.1f} MB")
     return out_file
 
 

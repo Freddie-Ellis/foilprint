@@ -7,8 +7,8 @@
 # ------------------------------------------------------------ settings
 $HostAlias  = "iridis"
 $RemoteRepo = "foilprint"          # TODO: the repo's path on Iridis, relative to your home folder (or absolute)
-$RunName    = "full-sweep2"        # the sweep's run_name
-$WithModels = $false               # $true also downloads <run>-models.tar.gz (~3 MB per trained model)
+$RunName    = "full-sweep3"        # the sweep's run_name
+$WithModels = $true                # $true also downloads <run>-models.tar.gz (~3 MB per trained model)
 # ---------------------------------------------------------------------
 
 $ErrorActionPreference = "Stop"

@@ -1,7 +1,7 @@
 """Write the FluidsBench entry files that go with the test predictions.
 
-Run after ``final_training``, ``refit_drag`` (``scarce`` only) and ``predict_test``, whose ``SPLIT`` setting this uses.
-``full`` also needs the sacct record saved from Iridis (see ``compute_accounting``). Fill in the settings block, then:
+Run after ``final_training``, ``refit_drag`` (``scarce`` only) and ``predict_test``, whose ``ENTRY`` setting this uses.
+The first ``full`` entry also needs the sacct record saved from Iridis (see ``compute_accounting``). Fill in the settings block, then:
 
     python -m foilprint.submission
 
@@ -36,7 +36,7 @@ from .compute_accounting import StageCompute, read_jobs, stage_compute
 from .flow_data import BASE_FEATURE_NAMES, NEAREST_WALL_FEATURES
 from .final_training import ENCODER_STAGE, FLOW_STAGE, TIMING_FILE
 from .flow_sweep import SweepConfig, load_sweep
-from .predict_test import OUT_DIR, SPLIT
+from .predict_test import ENTRY, OUT_DIR
 from .refit_drag import RECORD_FILE
 from .train_flow import FlowTrainConfig, load_encoder
 from .train_shape import ShapeTrainConfig
@@ -44,12 +44,13 @@ from .train_shape import ShapeTrainConfig
 Json = dict[str, Any]
 
 # ------------------------------------------------------------ settings
-# The sweep file's name and the submission id's, per split.
+# The sweep file's name and the end of the submission id, per entry.
 SHORT_NAMES: dict[str, tuple[str, str]] = {
-    "full": ("full", "full"), "scarce": ("scarce", "scarce"), "aoa_extrapolation": ("aoa_final", "aoa-extrapolation")}
-SWEEP_CONFIG: Path = paths.REPO / "configs" / f"flow_sweep_{SHORT_NAMES[SPLIT][0]}.toml"
+    "full": ("full", "full-v1"), "full_v2": ("full_v2", "full-v2"), "scarce": ("scarce", "scarce-v1"),
+    "aoa_extrapolation": ("aoa_final", "aoa-extrapolation-v1")}
+SWEEP_CONFIG: Path = paths.REPO / "configs" / f"flow_sweep_{SHORT_NAMES[ENTRY][0]}.toml"
 ENTRY_DIR: Path = OUT_DIR
-SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"  # read for ``full`` only
+SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"  # read for the first ``full`` entry only
 # Scores of the drag GP options on the `scarce` folds (docs/history.md, section 24); read for ``scarce`` only.
 DRAG_OPTION_SCORES: Path = paths.REPO / "results" / "scarce-drag-options"
 # The hold-out runs behind the `aoa_extrapolation` choices (docs/aoa-extrapolation-plan.md), as run folders: the baseline
@@ -59,7 +60,9 @@ AOA_RUNS: tuple[Path, Path, Path] = (
     paths.RUNS_DIR / "flow" / "aoa-baseline1" / "short" / "fold1",
     paths.RUNS_DIR / "flow" / "aoa-mirror1" / "short" / "fold0",
 )
-SUBMISSION_ID: str = f"foilprint-{SHORT_NAMES[SPLIT][1]}-v1"
+# The first ``full`` entry's sweep, whose scores the second one's notes compare with. Read for ``full_v2`` only.
+FIRST_FULL_SELECTION: Path = paths.RUNS_DIR / "flow" / "full-sweep2" / "selection.json"
+SUBMISSION_ID: str = f"foilprint-{SHORT_NAMES[ENTRY][1]}"
 MODEL_NAME: str = "foilprint (shape encoder + panel prior + FiLM MLP)"  # the leaderboard shows this
 SUBMITTER_NAME: str | None = "Freddie Ellis"
 INSTITUTION: str | None = "pinnit"
@@ -106,6 +109,16 @@ DATA_USE_NOTES: dict[str, str] = {
         "drag correction and to reject mirrored airfoils as extra training data. That check contains no stalled airfoil."
     ),
 }
+# The second ``full`` entry: added to the split's note, and its change summary.
+FULL_V2_NOTE: str = (
+    " This entry replaces foilprint-full-v1, whose test score was known when it was developed. Its two changes, a smooth "
+    "prior along the wall and a drag model on the logarithm of drag, were chosen on the same validation folds, not on "
+    "test results."
+)
+FULL_V2_CHANGES: str = (
+    "New model, trained again from scratch. The panel method prior is now smooth along the wall, and the drag Gaussian "
+    "process models the logarithm of pressure drag. All other settings are those of version 1."
+)
 # Whose training cases chose the network's settings: the end of each checkpoint's selection rule.
 SETTINGS_SOURCE: dict[str, str] = {
     "full": ".", "scarce": " of the full split (network) and the scarce split (training length).",
@@ -115,12 +128,17 @@ SETTINGS_SOURCE: dict[str, str] = {
 DRAG_CREDIT: str = (
     "Modelling the logarithm of drag was adopted from published scarce entries: Stochos DIM-GP, Simullus-AeroPhys, "
     "Potential-flow Transolver ensemble + GP drag correction, and Panel-prior FiLM MLP ensemble (5 members) with drag "
-    "correction. The first and last of these also use the panel method's lowest Cp as an input."
+    "correction."
 )
+PEAK_CREDIT: str = " The first and last of these also use the panel method's lowest Cp as an input."
 
 
-def data_use_note(split: splits.SplitId, data_root: Path = paths.DATASET_ROOT) -> str:
+def data_use_note(split: splits.SplitId, version: int = 1, data_root: Path = paths.DATASET_ROOT) -> str:
     """The split's ``DATA_USE_NOTES`` entry, with its overlap with the other splits' training cases counted."""
+    if version == 2:
+        if split != "full":
+            raise ValueError(f"no note is written for version 2 of the {split} entry")
+        return DATA_USE_NOTES[split] + FULL_V2_NOTE
     if split != "aoa_extrapolation":
         return DATA_USE_NOTES[split]
     test = splits.test_ids(split)
@@ -165,6 +183,11 @@ def load_model(checkpoints: Json) -> Model:
 # ------------------------------------------------------------- methodology
 
 
+SMOOTH_PRIOR_NOTE: dict[bool, str] = {False: "", True: (
+    "Along the wall the prior is interpolated between panels, because a panel method's velocity is jagged that close "
+    "to its panels. ")}
+
+
 def architecture(m: Model) -> Json:
     f, s, n = m.flow_cfg, m.shape_cfg, m.parameters
     total = sum(n.values())
@@ -176,7 +199,7 @@ def architecture(m: Model) -> Json:
     if f.drag_gp_suction_peak:
         gp_options += "The panel method's suction peak is one of its inputs. "
     if gp_options:
-        gp_options += DRAG_CREDIT + " "
+        gp_options += DRAG_CREDIT + (PEAK_CREDIT if f.drag_gp_suction_peak else "") + " "
 
     def component(cid: str, family: str, role: str, description: str) -> Json:
         return {"id": cid, "family": family, "role": role, "description": description, "parameter_count": n[cid]}
@@ -192,7 +215,7 @@ def architecture(m: Model) -> Json:
     return {
         "description": (
             "A physics prior corrected by a small network. A Hess-Smith panel method with a law of the wall boundary "
-            "layer gives velocity and pressure at every mesh point. A shape encoder compresses the airfoil outline "
+            "layer gives velocity and pressure at every mesh point. " + SMOOTH_PRIOR_NOTE[f.smooth_prior] + "A shape encoder compresses the airfoil outline "
             f"to {s.latent} numbers, which with angle of attack and Reynolds number condition, through FiLM scales "
             "and shifts, a network that predicts, at each point, the correction to the prior. A Gaussian process predicts "
             "each case's pressure drag, and the wall pressure is moved by the smallest amount that matches it at "
@@ -300,6 +323,25 @@ def separate_compute_note(sweep: SweepConfig, compute: dict[str, StageCompute]) 
         f"reads; and a first version of this final training on CPU ({refit.core_hours:,.0f} core hours), replaced by "
         f"this one before any test case was scored. All ran on AMD {cpus} nodes; hours are allocated cores x elapsed "
         "time from Slurm accounting. Earlier single fold development runs on a laptop GPU are not included either."
+    )
+
+
+def full_v2_compute_note(sweep: SweepConfig, first_selection: Path) -> str:
+    """The second `full` entry's folds: their time, and their scores against the first entry's on the same folds."""
+    hours = sum(json.loads((sweep.out_dir / c.name / f"fold{i}" / "metrics.json").read_text(encoding="utf-8"))["time_s"]
+                for c in sweep.candidates for i in sweep.folds) / 3600
+
+    def score(selection: Path) -> float:
+        s = json.loads(selection.read_text(encoding="utf-8"))
+        return next(c for c in s["candidates"] if c["name"] == s["chosen"])["bench_proj_overall_score"]["mean"]
+
+    return (
+        f"Done separately and not included: {sweep.k} fold cross validation of these settings ({len(sweep.tasks())} runs, "
+        f"{hours:.1f} hours of network training in total, each on 16 CPU cores of a university cluster). The mean "
+        f"FluidsBench validation score was {score(sweep.out_dir / 'selection.json'):.2f}, against "
+        f"{score(first_selection):.2f} for version 1 on the same folds. The cached physics priors and point features this "
+        "training reads were made for version 1; its entry describes them and the development of the other settings. "
+        "Short development runs on a laptop GPU are not included either."
     )
 
 
@@ -430,7 +472,7 @@ def inference_compute(timing: Json) -> Json:
     }
 
 
-def methodology(m: Model, sweep: SweepConfig, separate_note: str, training: Json, timing: Json) -> Json:
+def methodology(m: Model, sweep: SweepConfig, separate_note: str, training: Json, timing: Json, version: int) -> Json:
     f = m.flow_cfg
     roles: dict[str, tuple[list[str], str]] = {
         "flow_model": ([FLOW], "Flow network weights and normalisation statistics."),
@@ -440,7 +482,7 @@ def methodology(m: Model, sweep: SweepConfig, separate_note: str, training: Json
     return {
         "format": "fluidsbench-method-v1",
         "record_kind": "submitter_reported",
-        "record_note": ROLES_NOTE + data_use_note(f.split),
+        "record_note": ROLES_NOTE + data_use_note(f.split, version),
         "architecture": architecture(m),
         "data_handling": {
             "normalization": "Inputs, targets and each case's condition are standardised with means and standard "
@@ -589,6 +631,7 @@ def run_submission(
     submission_id: str = SUBMISSION_ID, submitter: str | None = SUBMITTER_NAME, institution: str | None = INSTITUTION,
     result_license: str | None = RESULT_LICENSE, cache_dir: Path = paths.CACHE_DIR, log: splits.Log = print,
     scores_dir: Path = DRAG_OPTION_SCORES, aoa_runs: tuple[Path, Path, Path] = AOA_RUNS,
+    first_selection: Path = FIRST_FULL_SELECTION,
 ) -> Json:
     """Write the three entry files and return the package config."""
     undecided = [label for label, value in (("SUBMITTER_NAME", submitter), ("INSTITUTION", institution),
@@ -604,11 +647,17 @@ def run_submission(
     model_dir = Path(m.checkpoints["flow_model"]["path"]).parent
     training: Json = json.loads((model_dir / TIMING_FILE).read_text(encoding="utf-8"))
     split = m.flow_cfg.split
+    series, _, number = submission_id.rpartition("-v")
+    version = int(number)
     sweep = load_sweep(sweep_config)
     if sweep.split != split:
         raise ValueError(f"{sweep_config.name} is for {sweep.split}, but the predictions are for {split}")
     compute: dict[str, StageCompute] = {}
-    if split == "full":
+    if version == 2:
+        if not m.flow_cfg.smooth_prior:
+            raise ValueError("version 2 describes the smooth prior, but the predictions' model does not use it")
+        separate_note = full_v2_compute_note(sweep, first_selection)
+    elif split == "full":
         jobs = read_jobs(sacct_file)
         compute = {name: stage_compute(jobs, name) for name in ("fp_prepare", "fp_flow", "fp_refit")}
         separate_note = separate_compute_note(sweep, compute)
@@ -622,14 +671,15 @@ def run_submission(
     train_curve_points = [len(wall_forces.load_weights(cache_dir, n)) for n in m.train_cases]
     config: Json = {
         "split_id": split, "submission_id": submission_id,
-        "result_revision": {"series_id": submission_id.rsplit("-v", 1)[0], "version": 1, "supersedes": None,
-                            "change_summary": "First submission."},
+        "result_revision": {"series_id": series, "version": version,
+                            "supersedes": f"{series}-v{version - 1}" if version > 1 else None,
+                            "change_summary": FULL_V2_CHANGES if version > 1 else "First submission."},
         "participant": {
             "model": MODEL_NAME, "model_type": "Coordinate network",
             "model_types": ["Coordinate network", "MLP", "Physics-guided", "Autoencoder", "Gaussian process"],
             "training_regime": "from_scratch", "target_data_used": "official_train",
             "external_pretraining": False, "pretraining_data": [],
-            "methodology": methodology(m, sweep, separate_note, training, timing),
+            "methodology": methodology(m, sweep, separate_note, training, timing, version),
             "submitter_name": submitter, "institution": institution, "paper_url": PAPER_URL,
         },
         "reproducibility": {"contract_version": "open-reproducibility-3.0", "access": "public",

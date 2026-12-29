@@ -26,7 +26,7 @@ from scipy.spatial import cKDTree
 
 from . import geometry, panel, splits
 from .naming import NU, parse_case_name
-from .wall_law import wall_law_fields
+from .wall_law import damping, surface_friction, wall_law_fields
 
 # v2 adds the law-of-the-wall fields (yplus_est, bl_frac); v3 flips the wall normals to point out of the airfoil,
 # which moves the wall-point pressure prior from inside the airfoil to just outside it; v4 adds ``near_wall``.
@@ -57,6 +57,11 @@ NEAR_WALL_FIELDS_VERSION: int = 1  # bump when nearest_wall_fields changes, so i
 # Floor on curvature [1/chord] before log10: flat panels give 0. Mid-chord curvature is O(1) and the leading edge
 # O(100), so 1e-2 sits well below both. TODO: check the feature's spread on fold 0 once computed.
 CURVATURE_FLOOR: float = 1e-2
+# ``smooth_prior_case``: off-wall points whose nearest wall point is beyond this |surface position| keep their prior,
+# and the blend's width in local panel lengths (0.25, 0.5 and 1 gave field pressure errors of 19.98%, 20.17% and 20.64%
+# on 24 training airfoils, against 20.14% unsmoothed).
+SMOOTH_PRIOR_MAX_S: float = 0.99
+SMOOTH_PRIOR_WIDTH: float = 0.5
 
 
 @dataclass
@@ -312,6 +317,45 @@ def case_wall_fields(
 ) -> np.ndarray:
     """Nearest-wall fields of one case's mesh points, from geometry and angle of attack only."""
     return nearest_wall_fields(position, sol or panel_solution(name, panels))
+
+
+def smooth_prior_case(case: CaseArrays, sol: panel.PanelSolution) -> CaseArrays:
+    """``case`` with its prior made smooth along the wall; needs its nearest-wall fields.
+
+    Close to the wall a panel method's velocity is jagged: it is singular at the panel edges, and the wall law takes
+    each point's values from its nearest panel. Node to node, the wall Cp jumped by 0.8% of its norm against 0.03% in
+    the CFD (docs/history.md, section 30). Here the wall's Cp and velocity are interpolated between panel nodes, and
+    blended into the panel field over about half a local panel length. y+ and the damping factor use interpolated
+    values at every distance. Off-wall points nearest the trailing edge, so the whole wake, are left as they were: the
+    two sides' velocities are opposite there and average to about zero.
+    """
+    if case.wall_fields is None:
+        raise ValueError(f"{case.name}: a smooth prior needs the nearest-wall fields")
+    node = node_wall_fields(sol)
+    n = len(sol.lengths)
+    prev = np.roll(np.arange(n), 1)
+    _, u_tau = surface_friction(sol, parse_case_name(case.name).reynolds)
+    length = 0.5 * (sol.lengths[prev] + sol.lengths)
+    friction = 0.5 * (np.abs(u_tau[prev]) + np.abs(u_tau))
+    # Along the outline s runs from one trailing-edge side to the other, so it is monotonic.
+    order = slice(None) if node[-1, 3] > node[0, 3] else slice(None, None, -1)
+    node_s = node[order, 3]
+    s = case.wall_fields[:, 3].astype(np.float64)
+    h, ut = (np.interp(s, node_s, np.append(v, v[0])[order]) for v in (length, friction))
+
+    fields = case.wall_fields.astype(np.float64)
+    normal, cp, vt = fields[:, :2], fields[:, 4], fields[:, 5]
+    tangent = np.column_stack([normal[:, 1], -normal[:, 0]])  # the panels' own: normal is left of travel
+    wall = np.column_stack([vt[:, None] * tangent, cp])
+    by_edge = (np.abs(s) > SMOOTH_PRIOR_MAX_S) & ~case.surface
+    weight = np.exp(-(case.sdf / (SMOOTH_PRIOR_WIDTH * h)) ** 2)
+    weight[by_edge] = 0.0
+    weight[case.surface] = 1.0
+    prior = (1.0 - weight)[:, None] * case.prior + weight[:, None] * wall
+    yplus, bl_frac = damping(case.sdf.astype(np.float64), vt, ut, parse_case_name(case.name).reynolds)
+    yplus, bl_frac = np.where(by_edge, case.yplus_est, yplus), np.where(by_edge, case.bl_frac, bl_frac)
+    return replace(case, prior=prior.astype(case.prior.dtype), yplus_est=yplus.astype(case.yplus_est.dtype),
+                   bl_frac=bl_frac.astype(case.bl_frac.dtype))
 
 
 # ---------------------------------------------------------------- cache

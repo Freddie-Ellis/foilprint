@@ -1,0 +1,23 @@
+# Validation folds for a second `full` entry (v2): the smooth wall prior and log drag, on Iridis.
+# Run with hpc/submit_sweep.sh (see docs/hpc.md). Results: runs/flow/full-sweep3/.
+#
+# Everything else matches the submitted model's sweep (flow_sweep_full.toml, candidate wall-share-0.1), and it reuses that
+# sweep's caches, folds and shape encoders. Compare with wall-share-0.1 in runs/flow/full-sweep2: 95.53 with the drag
+# projection, 95.49 without. Fold 0 on the laptop scored 98.29 (docs/history.md section 30). 1 candidate x 5 folds = 5 tasks.
+
+split = "full"
+run_name = "full-sweep3"
+shape_run = "full-hpc"
+k = 5
+folds = [0, 1, 2, 3, 4]
+
+[base]
+epochs = 625
+points_per_case = 8192
+pool_points = 131072
+wall_fraction = 0.1
+eval_every = 125
+
+[[candidates]]
+name = "smooth-prior-log-drag"
+settings = { smooth_prior = true, drag_gp_log = true }

@@ -59,7 +59,7 @@ def score_saved_model(
     model.to(device)
     cond = conditions(val_names, encode_shapes(val_names, Path(state["encoder"]), cache_dir, device))
     preds = {
-        n: predict_case(model, load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels), cond[i], norm,
+        n: predict_case(model, load_flow_case(cache_dir, n, cfg.nearest_wall_features, cfg.prior_panels, cfg.smooth_prior), cond[i], norm,
                         cfg.wall_scale,
                         cfg.prior, device,
                         columns=model_columns(cfg, norm))

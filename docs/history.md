@@ -29,6 +29,10 @@ measured yet, so differences under about 0.5 points may not be real. For the met
 | 18 | Per-case pressure weights in the loss (power 1) | `full-fold0-cpweight1` | 94.9 (raw 94.1) | no |
 | 19 | **Prior with 300 panels per side** instead of 150 | `full-fold0-panels300` | **95.9** (raw 95.9) | **yes** |
 | 20 | **50k steps with everything above, all 5 folds** (4 candidates, Iridis) | `full-sweep2` | 97.4 (raw 97.8); **5-fold mean 95.5** | **yes** (`wall-share-0.1`) |
+| 30 | **Smooth prior along the wall** (default budget; compare with 19) | `full-fold0-smoothprior` | **96.5** (raw 96.3) | candidate for `full` v2 |
+| 30 | **Smooth prior and log drag, 625 epochs** (compare with 97.36) | `full-fold0-long50k-smoothprior` | **98.3** (raw 98.0) | candidate for `full` v2 |
+| 30 | **Smooth prior and log drag, five folds** (compare with 95.53) | `full-sweep3` | **96.2** (raw 96.0) | better on every fold; settings for `full` v2 |
+| 31 | **`full` v2, official test score** (v1: 97.92) | `full-sweep3` final | **98.55** (test) | to submit after v1 is published |
 
 ## 0. Shape autoencoder: choosing its training (5-fold CV, run `full-20261211-183501`)
 
@@ -770,6 +774,111 @@ cases, on 28 December 2026.
   errors there are 0.94% velocity and 2.07% shear, against 0.40% and 1.00% for the best published entry.
 - The Cd R² is higher than that of the eight entries above except Stochos DIM-GP.
 - These are test results. They are recorded here, and must not be used to choose settings.
+
+## 30. Where `full` loses points, and a jagged wall prior (28 December 2026)
+
+Diagnosis for a second `full` entry, on `full` training airfoils only (`full-sweep2`, `wall-share-0.1`).
+
+- **Surface pressure is the largest loss** on each of folds 0 to 3: 0.77 of 2.4 points on average, then wall shear 0.49,
+  field pressure 0.46, velocity 0.39 and drag 0.25. On fold 4 the two separated airfoils dominate.
+- **Mostly not a generalisation gap:** fold 0's wall Cp error is 0.72% on 80 held-out airfoils and 0.54% on 80 it trained on.
+- **The prior is jagged along the wall.** Node to node jitter, as a share of the wall Cp norm: CFD 0.03%, the prior 0.81%,
+  the same panel solution interpolated between panels (the `wall_cp` input) 0.03%. The prior is evaluated 1e-5 chords
+  off the wall, close to the panels' edges. 81% of its jitter is within 10% of the surface length from the leading edge.
+- The network cancels part of it: 0.36% is left in its prediction, out of a total error of 0.68% (100 held-out airfoils,
+  without the last 3% before the trailing edge).
+- Smoothing the predicted wall Cp over 15 nodes, with no retraining, lowers that error from 0.68% to 0.54%.
+- The first mesh layer off the wall was jagged too: Cp 2.5% and u 1.1%, against 0.02% and 0.09% in the CFD.
+
+**Fix (`smooth_prior`, off by default):** wall Cp and velocity are interpolated between panel nodes and blended into the panel
+field over half a panel length, and y+ and the damping factor use interpolated values. The jitter falls to 0.03% (Cp) and
+0.12% (u). Points behind the trailing edge are unchanged, because the two sides' velocities cancel at that node.
+
+Fold 0, default budget (100 epochs), same encoder and seed, with the drag projection unless marked raw:
+
+| | Prior as before (`full-fold0-panels300`) | Smooth prior (`full-fold0-smoothprior`) |
+|---|---|---|
+| Overall score | 95.89 | **96.48** |
+| Overall, raw | 95.91 | **96.31** |
+| Surface pressure | 1.19% | **0.87%** |
+| Surface pressure, raw | 1.10% | **0.79%** |
+| Wall shear | 1.38% | **1.16%** |
+| Velocity | 0.76% | **0.72%** |
+| Field pressure | 1.43% | **1.28%** |
+| Cd R² | 0.982 | 0.982 |
+| Cd R², raw | **0.977** | 0.965 |
+
+- Every field error fell. Raw drag got slightly worse, and the projection restores it.
+- One fold, one seed, short training.
+
+**The gain holds at the full 625 epochs** (fold 0, same encoder, settings and seed, `full-fold0-long50k-smoothprior`, 3.7 h on the
+laptop GPU; the old prior's run was trained on Iridis CPUs):
+
+| | Old prior, submitted drag GP | Smooth prior, submitted drag GP | Smooth prior, log drag GP |
+|---|---|---|---|
+| Overall score | 97.36 | 97.68 | **98.29** |
+| Surface pressure | 0.85% | 0.67% | **0.53%** |
+| Wall shear | 0.78% | **0.67%** | **0.67%** |
+| Velocity | 0.32% | **0.30%** | **0.30%** |
+| Field pressure | 0.73% | **0.66%** | **0.66%** |
+| Cd R² | 0.967 | 0.967 | **0.998** |
+
+- Raw, without the drag projection: 97.81 -> 98.00, with surface pressure 0.71 -> 0.50%, but Cd R² 0.987 -> 0.978.
+- With the smooth prior and log drag, surface pressure improved on 151 of the 160 validation airfoils, velocity on 146,
+  wall shear on 139 and field pressure on 138.
+- Of the 0.93 gained, log drag alone gives about 0.47: the old prior's network scores 97.83 with it (section 26, rebuilt shape
+  codes). The smooth prior adds the other 0.46.
+- The five fold check is below.
+
+**All five folds, 625 epochs on Iridis** (`full-sweep3`, 29 December 2026), with the drag projection, against the submitted
+settings (`full-sweep2`, `wall-share-0.1`):
+
+| | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 | Mean |
+|---|---|---|---|---|---|---|
+| Submitted settings (v1) | 97.36 | 97.54 | 97.81 | 97.78 | 87.15 | 95.53 |
+| Smooth prior, log drag GP (v2) | **98.24** | **98.13** | **98.36** | **98.50** | **87.70** | **96.19** |
+
+| Mean of five folds | v1 | v2 |
+|---|---|---|
+| Surface pressure | 1.05% | **0.77%** |
+| Wall shear | 1.21% | **1.02%** |
+| Velocity | 0.46% | **0.44%** |
+| Field pressure | 1.48% | **1.42%** |
+| Cd R² | 0.917 | **0.932** |
+| Velocity profiles R² | **0.9993** | 0.9992 |
+| Overall, raw | 95.49 | **95.99** |
+
+- v2 wins on every fold. Without fold 4 the means are 97.62 and 98.31.
+- Surface pressure improved on 599 of the 640 airfoils that can be paired (fold 1 has no v1 per-case file).
+- **The two separated airfoils in fold 4 (-4.4 degrees) are not fixed.** Predicted Cd is 0.0103 and 0.0098, against 0.0459 and
+  0.0346 in the CFD. Without those two, fold 4's Cd R² is 0.999 and its surface pressure error 0.33%.
+- Fold 0 agrees with the laptop GPU run (98.24 against 98.29).
+- Both are `full` training cases but `aoa_extrapolation` test cases, so no fix aimed at them will be tried.
+- Decision: v2's settings are confirmed for `full`. The final model was trained on all 800 cases on Kaggle on 29 December ([steps](kaggle.md)).
+  Test predictions took 2.30 s per case on the laptop. The official score is in section 31.
+- Scripts: `results/v2-wall-diagnosis/` (not in git).
+
+## 31. The official `full` test score of v2: 98.55
+
+The final v2 model was scored once by FluidsBench's evaluator on the 200 test cases, on 29 December 2026.
+
+| | v1 | v2 |
+|---|---|---|
+| Overall score | 97.92 | **98.55** |
+| Surface pressure | 0.64% | **0.39%** |
+| Wall shear | 0.92% | **0.63%** |
+| Velocity | 0.28% | **0.26%** |
+| Field pressure | 0.57% | **0.51%** |
+| Cd R² | 0.985 | **0.995** |
+| Cl R² | 0.9999 | 0.9999 |
+| Velocity profiles R² | 0.9993 | **0.9994** |
+
+- The gain of 0.63 matches the folds' 0.66.
+- Against the 33 `full` entries published on 28 December it would be 8th; v1 would be 12th. The seven above it use 2.0 million
+  to 1.2 billion parameters, against 1.08 million here.
+- These are test results. They are recorded here, and must not be used to choose settings.
+- `TODO:` submit once the first entry is approved and published. Until then FluidsBench's contributor validation refuses v2, and that
+  is its only error. The package is in WSL, `submissions/airfrans/foilprint-full-v2`.
 
 ## Ideas not yet tried
 

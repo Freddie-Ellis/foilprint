@@ -45,7 +45,7 @@ import numpy as np
 import torch
 
 from . import drag_gp, paths, splits
-from .flow_data import case_from_meshes, case_wall_fields, panel_solution, read_meshes
+from .flow_data import case_from_meshes, case_wall_fields, panel_solution, read_meshes, smooth_prior_case
 from .flow_sweep import SHAPE_ENCODER_FILE
 from .models.autoencoder import MultiTaskShapeAE
 from .models.flow import FiLMFlowNet
@@ -67,13 +67,13 @@ from .train_flow import (
 from .wall_forces import wall_force_weights_from_meshes
 
 # ------------------------------------------------------------ settings
-SPLIT: splits.SplitId = "aoa_extrapolation"  # the entry to predict; ``submission`` reads this too
-# Per split: the sweep whose selection.json names the final candidate, and the final model's folder in it. "final-gpu"
-# is final_training's model; "final-gpu-drag" is the same networks with refit_drag's GP.
+ENTRY: str = "full_v2"  # the entry to predict, one of FINAL_MODELS; ``submission`` reads this too
+# Per entry: the sweep whose selection.json names the final candidate, and the final model's folder in it. "final-gpu"
+# is final_training's model; "final-gpu-drag" is the same networks with refit_drag's GP. The split is the model's own.
 FINAL_MODELS: dict[str, tuple[str, str]] = {
-    "full": ("full-sweep2", "final-gpu"), "scarce": ("scarce-sweep1", "final-gpu-drag"),
-    "aoa_extrapolation": ("aoa-final1", "final-gpu")}
-SWEEP_RUN, REFIT_FOLDER = FINAL_MODELS[SPLIT]
+    "full": ("full-sweep2", "final-gpu"), "full_v2": ("full-sweep3", "final-gpu"),
+    "scarce": ("scarce-sweep1", "final-gpu-drag"), "aoa_extrapolation": ("aoa-final1", "final-gpu")}
+SWEEP_RUN, REFIT_FOLDER = FINAL_MODELS[ENTRY]
 SWEEP_DIR: Path = paths.RUNS_DIR / "flow" / SWEEP_RUN
 DATA_ROOT: Path = paths.DATASET_ROOT
 OUT_DIR: Path = paths.RUNS_DIR / "submission" / SWEEP_RUN
@@ -167,6 +167,8 @@ def predict_meshes(p: Predictor, name: str, mesh: Any, airfoil: Any) -> np.ndarr
     case = case_from_meshes(name, mesh, airfoil, with_targets=False, sol=sol, device=p.device)
     if p.cfg.nearest_wall_features:
         case.wall_fields = case_wall_fields(name, case.position, sol=sol)
+    if p.cfg.smooth_prior:
+        case = smooth_prior_case(case, sol)
     z = encode_with(p.encoder, p.encoder_state, [name], None, p.device)
     cond = conditions([name], z)
     pred = predict_case(p.model, case, cond[0], p.norm, p.cfg.wall_scale, p.cfg.prior, p.device, columns=p.columns)

@@ -1,0 +1,25 @@
+# Validation folds, then the final model, for a second `scarce` entry (v2): the smooth wall prior, on Kaggle.
+# Run by kaggle/scarce_v2_sweep.ipynb (see docs/kaggle.md). Results: runs/flow/scarce-sweep2/.
+#
+# Everything else matches the submitted `scarce` model (flow_sweep_scarce.toml, candidate steps-25k, with refit_drag's drag
+# options), on the same folds and shape encoders. Compare with that model's 90.17 (docs/history.md, section 24).
+# 1 candidate x 5 folds = 5 tasks.
+
+split = "scarce"
+run_name = "scarce-sweep2"
+shape_run = "scarce-kaggle"
+k = 5
+folds = [0, 1, 2, 3, 4]
+
+[base]
+epochs = 1250
+points_per_case = 8192
+pool_points = 131072
+wall_fraction = 0.1
+eval_every = 250
+drag_gp_log = true
+drag_gp_suction_peak = true
+
+[[candidates]]
+name = "smooth-prior"
+settings = { smooth_prior = true }

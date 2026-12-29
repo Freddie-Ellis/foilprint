@@ -440,3 +440,37 @@ def test_train_flow_with_mirrored_cases(tmp_path: Path) -> None:
     assert any("pool ready: 16 cases" in line for line in log)
     # Originals and flipped cases together have a mean angle of zero.
     assert abs(torch.load(tmp_path / "flow" / "model.pt", weights_only=False)["norm"]["cond_mean"][-2]) < 1e-5
+
+
+def test_smooth_prior_removes_panel_edge_jitter_and_keeps_the_far_field() -> None:
+    from foilprint.flow_data import nearest_wall_fields, panel_solution, prior_fields, smooth_prior_case
+
+    name = "airFoil2D_SST_50.0_6.0_4.0_4.0_12.0"
+    sol = panel_solution(name, 100)
+    # Points marching along the upper side, several per panel, on the wall, just off it, and well away.
+    k = np.flatnonzero((sol.control_points[:, 0] > 0.05) & (sol.control_points[:, 0] < 0.6) & (sol.normals[:, 1] > 0.5))
+    frac = np.tile(np.linspace(0.05, 0.95, 7), len(k))
+    panels = np.repeat(k, 7)
+    base = sol.nodes[panels] + (frac * sol.lengths[panels])[:, None] * sol.tangents[panels]
+
+    def both(distance: float) -> tuple[CaseArrays, CaseArrays]:
+        dist = np.full(len(base), distance)
+        pos = base + distance * sol.normals[panels]
+        normals = sol.normals[panels] if distance == 0.0 else np.zeros_like(base)
+        prior, yplus, damp = prior_fields(name, pos, dist, normals, sol=sol)
+        case = CaseArrays(name=name, position=pos, sdf=dist, normals=normals, surface=dist == 0, prior=prior,
+                          yplus_est=yplus, bl_frac=damp, target=None, wall_fields=nearest_wall_fields(pos, sol))
+        return case, smooth_prior_case(case, sol)
+
+    def jumps(v: np.ndarray) -> float:
+        return float(np.abs(np.diff(v, n=2)).max())
+
+    for distance in (0.0, 2e-6):
+        raw, smooth = both(distance)
+        assert jumps(smooth.prior[:, 2]) < 0.1 * jumps(raw.prior[:, 2])
+        np.testing.assert_allclose(np.median(smooth.prior - raw.prior, axis=0), 0.0, atol=0.02)
+    raw, smooth = both(2e-6)
+    assert jumps(smooth.bl_frac) < 0.2 * jumps(raw.bl_frac)
+    raw, smooth = both(0.2)
+    np.testing.assert_array_equal(smooth.prior, raw.prior)
+    np.testing.assert_allclose(smooth.bl_frac, raw.bl_frac, rtol=0.05)
