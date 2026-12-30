@@ -1,11 +1,12 @@
 # Training on Kaggle GPUs
 
-Five notebooks, each with its own upload made by `foilprint.kaggle_bundle` (settings at the top of that file):
+Six notebooks, each with its own upload made by `foilprint.kaggle_bundle` (settings at the top of that file):
 
 | Notebook | Split | What it runs | `SWEEP_CONFIG`, `WITH_FOLDS` |
 |---|---|---|---|
 | `kaggle/scarce_sweep.ipynb` | `scarce` | 5-fold sweep, then the final model | `flow_sweep_scarce.toml`, `True` |
 | `kaggle/scarce_v2_sweep.ipynb` | `scarce`, second entry | 5 folds, then the final model | `flow_sweep_scarce_v2.toml`, `True`, with `CODE_ONLY = True` |
+| `kaggle/scarce_v2_final.ipynb` | `scarce`, second entry | the final model only | the same upload as `scarce_v2_sweep.ipynb` |
 | `kaggle/final_training.ipynb` | `full` | the final model only | `flow_sweep_full.toml`, `False` |
 | `kaggle/full_v2_final.ipynb` | `full`, second entry | the final model only | `flow_sweep_full_v2.toml`, `False`, with `CODE_ONLY = True` |
 | `kaggle/aoa_final.ipynb` | `aoa_extrapolation` | the final model only | `flow_sweep_aoa_final.toml`, `False` |
@@ -50,7 +51,13 @@ the first entry only if its mean beats that. The final model is trained either w
 5. Set the accelerator to **GPU T4 x2**, turn the internet on, then **Save Version > Save & Run All**.
 6. Download `foilprint-scarce-v2-results.zip` and unpack its `flow/scarce-sweep2/` into `runs/flow/`.
 
-`TODO:` add the entry to `predict_test` and `submission` once the folds show whether v2 is better.
+**With little GPU time,** use `kaggle/scarce_v2_final.ipynb` with the same two datasets. It trains only the final model (about
+an hour; the first entry's took 0.86 h) and gives `foilprint-scarce-v2-final-gpu.zip`, which unpacks into
+`runs/flow/scarce-sweep2/`. The folds still have to be run before the model is used: on Iridis, see [hpc.md](hpc.md).
+
+The folds averaged 90.76, so v2 is used (history.md, section 32). With `ENTRY = "scarce_v2"` in `predict_test`, run
+`python -m foilprint.predict_test`, then `python -m foilprint.submission`. In WSL, run `wsl/score.sh <step> scarce_v2` for
+`validate`, `evaluate` (once) and `package`.
 
 ## `aoa_extrapolation`: the final model
 

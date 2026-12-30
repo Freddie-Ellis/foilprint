@@ -123,6 +123,18 @@ caches and shape encoders of `full-sweep2`. Copy the code over first, on the PC,
 scp -r C:\dev\foilprint\src C:\dev\foilprint\hpc C:\dev\foilprint\configs iridis:~/foilprint/
 ```
 
+### The `scarce` v2 folds
+
+`configs/flow_sweep_scarce_v2.toml` (run `scarce-sweep2`) trains the smooth prior on the five `scarce` folds, with the shape
+encoders the first `scarce` entry was trained with on Kaggle. Copy the code and those encoders over first, on the PC:
+
+```powershell
+scp -r C:\dev\foilprint\src C:\dev\foilprint\hpc C:\dev\foilprint\configs iridis:~/foilprint/
+scp -r C:\dev\foilprint\runs\shape_ae\scarce-kaggle iridis:~/foilprint/runs/shape_ae/
+```
+
+Without the encoders, the prepare job would train new ones and the comparison with 90.17 would not be like for like.
+
 ## Downloading results to your PC
 
 The collect job leaves two archives in `results/` on Iridis:

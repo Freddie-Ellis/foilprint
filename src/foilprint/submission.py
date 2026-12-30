@@ -47,11 +47,12 @@ Json = dict[str, Any]
 # The sweep file's name and the end of the submission id, per entry.
 SHORT_NAMES: dict[str, tuple[str, str]] = {
     "full": ("full", "full-v1"), "full_v2": ("full_v2", "full-v2"), "scarce": ("scarce", "scarce-v1"),
+    "scarce_v2": ("scarce_v2", "scarce-v2"),
     "aoa_extrapolation": ("aoa_final", "aoa-extrapolation-v1")}
 SWEEP_CONFIG: Path = paths.REPO / "configs" / f"flow_sweep_{SHORT_NAMES[ENTRY][0]}.toml"
 ENTRY_DIR: Path = OUT_DIR
 SACCT_FILE: Path = paths.REPO / "results" / "sacct.txt"  # read for the first ``full`` entry only
-# Scores of the drag GP options on the `scarce` folds (docs/history.md, section 24); read for ``scarce`` only.
+# Scores of the drag GP options on the `scarce` folds (docs/history.md, section 24); read for both ``scarce`` entries.
 DRAG_OPTION_SCORES: Path = paths.REPO / "results" / "scarce-drag-options"
 # The hold-out runs behind the `aoa_extrapolation` choices (docs/aoa-extrapolation-plan.md), as run folders: the baseline
 # on unseen angles, its control on seen angles, and mirrored airfoils on unseen angles. Read for that split only.
@@ -109,16 +110,24 @@ DATA_USE_NOTES: dict[str, str] = {
         "drag correction and to reject mirrored airfoils as extra training data. That check contains no stalled airfoil."
     ),
 }
-# The second ``full`` entry: added to the split's note, and its change summary.
-FULL_V2_NOTE: str = (
+# The second ``full`` and ``scarce`` entries: added to the split's note, and their change summaries.
+V2_NOTES: dict[str, str] = {"full": (
     " This entry replaces foilprint-full-v1, whose test score was known when it was developed. Its two changes, a smooth "
     "prior along the wall and a drag model on the logarithm of drag, were chosen on the same validation folds, not on "
     "test results."
-)
-FULL_V2_CHANGES: str = (
+), "scarce": (
+    " This entry replaces foilprint-scarce-v1. Its one change is a smooth prior along the wall, chosen on validation folds "
+    "of the full split's training cases and confirmed on the scarce folds before this model was evaluated. The test scores "
+    "of foilprint-scarce-v1 and of our second full split entry, which have the same test cases, were known by then, but "
+    "were not used for the choice."
+)}
+V2_CHANGES: dict[str, str] = {"full": (
     "New model, trained again from scratch. The panel method prior is now smooth along the wall, and the drag Gaussian "
     "process models the logarithm of pressure drag. All other settings are those of version 1."
-)
+), "scarce": (
+    "New model, trained again from scratch. The panel method prior is now smooth along the wall. All other settings are "
+    "those of version 1."
+)}
 # Whose training cases chose the network's settings: the end of each checkpoint's selection rule.
 SETTINGS_SOURCE: dict[str, str] = {
     "full": ".", "scarce": " of the full split (network) and the scarce split (training length).",
@@ -136,9 +145,9 @@ PEAK_CREDIT: str = " The first and last of these also use the panel method's low
 def data_use_note(split: splits.SplitId, version: int = 1, data_root: Path = paths.DATASET_ROOT) -> str:
     """The split's ``DATA_USE_NOTES`` entry, with its overlap with the other splits' training cases counted."""
     if version == 2:
-        if split != "full":
+        if split not in V2_NOTES:
             raise ValueError(f"no note is written for version 2 of the {split} entry")
-        return DATA_USE_NOTES[split] + FULL_V2_NOTE
+        return DATA_USE_NOTES[split] + V2_NOTES[split]
     if split != "aoa_extrapolation":
         return DATA_USE_NOTES[split]
     test = splits.test_ids(split)
@@ -326,20 +335,28 @@ def separate_compute_note(sweep: SweepConfig, compute: dict[str, StageCompute]) 
     )
 
 
-def full_v2_compute_note(sweep: SweepConfig, first_selection: Path) -> str:
-    """The second `full` entry's folds: their time, and their scores against the first entry's on the same folds."""
+def mean_fold_score(selection: Path) -> float:
+    """The chosen candidate's mean validation score with the drag projection."""
+    s = json.loads(selection.read_text(encoding="utf-8"))
+    return next(c for c in s["candidates"] if c["name"] == s["chosen"])["bench_proj_overall_score"]["mean"]
+
+
+def drag_option_score(scores_dir: Path, folds: list[int], option: str) -> float:
+    """The first `scarce` entry's mean validation score with one of the drag GP's options."""
+    return statistics.mean(json.loads((scores_dir / f"fold{i}.json").read_text(encoding="utf-8"))["scores"][option][
+        "overall_score"] for i in folds)
+
+
+def v2_compute_note(sweep: SweepConfig, first_score: float) -> str:
+    """A second entry's folds: their time, and their mean score against the first entry's on the same folds."""
     hours = sum(json.loads((sweep.out_dir / c.name / f"fold{i}" / "metrics.json").read_text(encoding="utf-8"))["time_s"]
                 for c in sweep.candidates for i in sweep.folds) / 3600
-
-    def score(selection: Path) -> float:
-        s = json.loads(selection.read_text(encoding="utf-8"))
-        return next(c for c in s["candidates"] if c["name"] == s["chosen"])["bench_proj_overall_score"]["mean"]
 
     return (
         f"Done separately and not included: {sweep.k} fold cross validation of these settings ({len(sweep.tasks())} runs, "
         f"{hours:.1f} hours of network training in total, each on 16 CPU cores of a university cluster). The mean "
-        f"FluidsBench validation score was {score(sweep.out_dir / 'selection.json'):.2f}, against "
-        f"{score(first_selection):.2f} for version 1 on the same folds. The cached physics priors and point features this "
+        f"FluidsBench validation score was {mean_fold_score(sweep.out_dir / 'selection.json'):.2f}, against "
+        f"{first_score:.2f} for version 1 on the same folds. The cached physics priors and point features this "
         "training reads were made for version 1; its entry describes them and the development of the other settings. "
         "Short development runs on a laptop GPU are not included either."
     )
@@ -349,8 +366,7 @@ def scarce_compute_note(sweep: SweepConfig, scores_dir: Path) -> str:
     """The `scarce` work that is not in the training totals, and how the drag GP's options were chosen."""
     hours = sum(json.loads((sweep.out_dir / c.name / f"fold{i}" / "metrics.json").read_text(encoding="utf-8"))["time_s"]
                 for c in sweep.candidates for i in sweep.folds) / 3600
-    folds = [json.loads((scores_dir / f"fold{i}.json").read_text(encoding="utf-8"))["scores"] for i in sweep.folds]
-    before, after = (statistics.mean(s[key]["overall_score"] for s in folds) for key in ("submitted", "log+peak"))
+    before, after = (drag_option_score(scores_dir, sweep.folds, key) for key in ("submitted", "log+peak"))
     return (
         f"Done separately and not included: {sweep.k} fold cross validation of {len(sweep.candidates)} training lengths "
         f"({len(sweep.tasks())} runs, {hours:.1f} GPU hours of network training on Tesla T4), which chose the length used "
@@ -656,7 +672,8 @@ def run_submission(
     if version == 2:
         if not m.flow_cfg.smooth_prior:
             raise ValueError("version 2 describes the smooth prior, but the predictions' model does not use it")
-        separate_note = full_v2_compute_note(sweep, first_selection)
+        separate_note = v2_compute_note(sweep, mean_fold_score(first_selection) if split == "full"
+                                        else drag_option_score(scores_dir, sweep.folds, "log+peak"))
     elif split == "full":
         jobs = read_jobs(sacct_file)
         compute = {name: stage_compute(jobs, name) for name in ("fp_prepare", "fp_flow", "fp_refit")}
@@ -673,7 +690,7 @@ def run_submission(
         "split_id": split, "submission_id": submission_id,
         "result_revision": {"series_id": series, "version": version,
                             "supersedes": f"{series}-v{version - 1}" if version > 1 else None,
-                            "change_summary": FULL_V2_CHANGES if version > 1 else "First submission."},
+                            "change_summary": V2_CHANGES[split] if version > 1 else "First submission."},
         "participant": {
             "model": MODEL_NAME, "model_type": "Coordinate network",
             "model_types": ["Coordinate network", "MLP", "Physics-guided", "Autoencoder", "Gaussian process"],

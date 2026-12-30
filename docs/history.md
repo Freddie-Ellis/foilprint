@@ -880,6 +880,56 @@ The final v2 model was scored once by FluidsBench's evaluator on the 200 test ca
 - `TODO:` submit once the first entry is approved and published. Until then FluidsBench's contributor validation refuses v2, and that
   is its only error. The package is in WSL, `submissions/airfrans/foilprint-full-v2`.
 
+## 32. The smooth prior on `scarce` (v2)
+
+`scarce-sweep2`: the submitted `scarce` model with the smooth wall prior (section 30), on the same five folds and shape
+encoders. Trained on Iridis (v1's folds ran on Kaggle), with log drag, the suction peak and the drag projection in both. The
+rule was set before the folds ran: v2 replaces v1 only if its mean beats 90.17.
+
+| | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 | Mean |
+|---|---|---|---|---|---|---|
+| Submitted (v1) | **72.50** | 89.55 | 96.29 | 96.36 | 96.15 | 90.17 |
+| Smooth prior (v2) | 72.09 | **91.44** | **96.75** | **96.84** | **96.66** | **90.76** |
+
+| Mean of five folds | v1 | v2 |
+|---|---|---|
+| Surface pressure | 2.35% | **2.07%** |
+| Wall shear | 2.79% | **2.42%** |
+| Velocity | 1.17% | **1.12%** |
+| Field pressure | 3.80% | **3.68%** |
+| Cd R² | **0.863** | 0.862 |
+
+- v2 is better on four folds. Fold 0 holds the separated airfoil of section 24, whose field pressure error went from
+  409% to 434%; neither version predicts it.
+- Before the drag projection, surface pressure improved on 164 of the 200 airfoils.
+- Decision: v2 replaces v1. Its final model was trained on all 200 cases on Kaggle on 29 December 2026 (0.82 h on one T4).
+- When this was decided, the test scores of `scarce` v1 (96.00) and `full` v2 (98.55), on the same 200 test cases, were known. They
+  were not used for the choice, and the submission says so.
+- The official score is in section 33.
+
+## 33. The official `scarce` test score of v2: 96.48
+
+The final scarce v2 model was scored once by FluidsBench's evaluator on the 200 test cases, on 30 December 2026.
+
+| | v1 | v2 |
+|---|---|---|
+| Overall score | 96.00 | **96.48** |
+| Surface pressure | 1.11% | **0.90%** |
+| Wall shear | 2.11% | **1.76%** |
+| Velocity | 0.70% | **0.65%** |
+| Field pressure | 1.19% | **1.12%** |
+| Cd R² | **0.9925** | 0.9918 |
+| Cl R² | **0.99975** | 0.99972 |
+| Velocity profiles R² | **0.9981** | 0.9978 |
+
+- The gain of 0.48 is close to the folds' 0.59. All four field errors fell; drag, lift and the profiles are very slightly worse.
+- Against the 30 `scarce` entries published on 28 December it would be 8th; v1 would be 10th. The seven above it use 5.9 million to
+  405 million parameters, against 1.08 million here.
+- Test predictions took 2.19 s per case on the laptop.
+- These are test results. They are recorded here, and must not be used to choose settings.
+- `TODO:` submit once the first entry (pull request 393) is approved and published. Until then FluidsBench's contributor validation
+  refuses v2, and that is its only error. The package is in WSL, `submissions/airfrans/foilprint-scarce-v2`.
+
 ## Ideas not yet tried
 
 - Fourier features of surface position and log wall distance (the nearest-wall inputs are in, section 17).

@@ -19,6 +19,7 @@ from foilprint.train_shape import ShapeTrainConfig
 
 FULL_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_full.toml"  # whichever split the settings name
 FULL_V2_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_full_v2.toml"
+SCARCE_V2_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_scarce_v2.toml"
 SCARCE_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_scarce.toml"
 AOA_SWEEP: Path = paths.REPO / "configs" / "flow_sweep_aoa_final.toml"
 
@@ -236,6 +237,34 @@ def test_second_full_entry_names_the_first_and_its_changes(tmp_path: Path) -> No
     torch.save(state, tmp_path / "model.pt")
     with pytest.raises(ValueError, match="does not use it"):
         run("foilprint-full-v2")
+
+
+def test_second_scarce_entry_names_the_first_and_its_change(tmp_path: Path) -> None:
+    _write_entry(tmp_path, "scarce")
+    state = torch.load(tmp_path / "model.pt", weights_only=False)
+    state["config"]["smooth_prior"] = True
+    torch.save(state, tmp_path / "model.pt")
+    sweep = load_sweep(SCARCE_V2_SWEEP).model_copy(update={"run_name": str(tmp_path / "sweep")})
+    name = sweep.candidates[0].name
+    for i in sweep.folds:
+        folder = sweep.out_dir / name / f"fold{i}"
+        folder.mkdir(parents=True)
+        (folder / "metrics.json").write_text(json.dumps({"time_s": 7200.0}), encoding="utf-8")
+        (tmp_path / f"fold{i}.json").write_text(
+            json.dumps({"scores": {"log+peak": {"overall_score": 90.0 + i}}}), encoding="utf-8")
+    (sweep.out_dir / "selection.json").write_text(json.dumps({"chosen": name, "candidates": [
+        {"name": name, "bench_proj_overall_score": {"mean": 93.5}}]}), encoding="utf-8")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(submission, "load_sweep", lambda _: sweep)
+        config = submission.run_submission(
+            tmp_path, SCARCE_V2_SWEEP, tmp_path / "no-sacct.txt", "foilprint-scarce-v2", "A Person", "An Institution",
+            "CC-BY-4.0", tmp_path / "cache", log=lambda _: None, scores_dir=tmp_path)
+    assert config["result_revision"]["supersedes"] == "foilprint-scarce-v1"
+    method = config["participant"]["methodology"]
+    assert "replaces foilprint-scarce-v1" in method["record_note"] and "were known by then" in method["record_note"]
+    assert "logarithm of drag" not in config["result_revision"]["change_summary"]
+    notes = method["training"]["stages"][1]["compute"]["measurement_notes"]
+    assert "score was 93.50, against 92.00 for version 1" in notes and "5 runs, 10.0 hours" in notes
 
 
 def test_sweep_of_another_split_is_refused(tmp_path: Path, sacct: Path) -> None:

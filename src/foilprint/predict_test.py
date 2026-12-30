@@ -67,12 +67,13 @@ from .train_flow import (
 from .wall_forces import wall_force_weights_from_meshes
 
 # ------------------------------------------------------------ settings
-ENTRY: str = "full_v2"  # the entry to predict, one of FINAL_MODELS; ``submission`` reads this too
+ENTRY: str = "scarce_v2"  # the entry to predict, one of FINAL_MODELS; ``submission`` reads this too
 # Per entry: the sweep whose selection.json names the final candidate, and the final model's folder in it. "final-gpu"
 # is final_training's model; "final-gpu-drag" is the same networks with refit_drag's GP. The split is the model's own.
 FINAL_MODELS: dict[str, tuple[str, str]] = {
     "full": ("full-sweep2", "final-gpu"), "full_v2": ("full-sweep3", "final-gpu"),
-    "scarce": ("scarce-sweep1", "final-gpu-drag"), "aoa_extrapolation": ("aoa-final1", "final-gpu")}
+    "scarce": ("scarce-sweep1", "final-gpu-drag"), "scarce_v2": ("scarce-sweep2", "final-gpu"),
+    "aoa_extrapolation": ("aoa-final1", "final-gpu")}
 SWEEP_RUN, REFIT_FOLDER = FINAL_MODELS[ENTRY]
 SWEEP_DIR: Path = paths.RUNS_DIR / "flow" / SWEEP_RUN
 DATA_ROOT: Path = paths.DATASET_ROOT
